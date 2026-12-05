@@ -27,7 +27,6 @@ import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.roundToLong
 
 enum class ScanMode { PURE_SHARPNESS, PORTRAIT_HERO }
 
@@ -215,124 +214,58 @@ class FrameSharpnessScanner(private val context: Context) {
         }
 
     /**
-     * Multi-Frame Crisp Stack Denoise:
-     * Extracts up to 5 adjacent frames around centerMs, rejects motion-shifted neighbors
-     * to prevent ghosting, and blends aligned frames with 2x center-frame weight.
+     * Ghost-free Single-Frame Crisp Enhance:
+     * Applies edge-thresholded Unsharp Masking (sharpens real details without amplifying flat ISO grain)
+     * on the exact selected frame—zero multi-frame ghosting on moving subjects.
      */
-    @OptIn(UnstableApi::class)
-    suspend fun extractCrispStackFrame(
-        uri: Uri,
-        centerMs: Long,
-        meta: VideoMeta
-    ): Pair<Bitmap?, Int> = withContext(extractorDispatcher) {
-        val frameMs = (1000f / meta.fps.coerceAtLeast(1f)).roundToLong().coerceAtLeast(16L)
-        val offsets = listOf(0L, -frameMs, frameMs, -2L * frameMs, 2L * frameMs)
-        val timestamps = offsets
-            .map { (centerMs + it).coerceIn(0L, meta.durationMs.coerceAtLeast(0L)) }
-            .distinct()
+    suspend fun extractCrispEnhancedFrame(uri: Uri, timestampMs: Long): Bitmap? {
+        val raw = extractFullResFrame(uri, timestampMs) ?: return null
+        val w = raw.width
+        val h = raw.height
+        if (w < 4 || h < 4) return raw
 
-        val frames = mutableListOf<Bitmap>()
-        try {
-            FrameExtractor.Builder(context, MediaItem.fromUri(uri))
-                .setSeekParameters(SeekParameters.EXACT)
-                .setMediaCodecSelector(MediaCodecSelector.DEFAULT)
-                .build().use { extractor ->
-                    for (ts in timestamps) {
-                        coroutineContext.ensureActive()
-                        val bmp = runCatching { extractor.getFrame(ts).get().bitmap }.getOrNull()
-                        if (bmp != null) frames.add(bmp)
-                    }
-                }
-        } catch (ce: CancellationException) {
-            frames.forEach { it.recycle() }
-            throw ce
-        } catch (_: Throwable) {
-        }
+        val src = IntArray(w * h)
+        raw.getPixels(src, 0, w, 0, 0, w, h)
+        raw.recycle()
 
-        if (frames.isEmpty()) {
-            val fallback = extractFullResFrame(uri, centerMs)
-            return@withContext Pair(fallback, if (fallback != null) 1 else 0)
-        }
+        val dst = src.copyOf()
+        val amount = 0.55f
+        val threshold = 6 // Skip flat/noisy low-contrast areas to avoid amplifying grain
 
-        val anchor = frames[0]
-        if (frames.size == 1) return@withContext Pair(anchor, 1)
-
-        val w = anchor.width
-        val h = anchor.height
-        val totalPixels = w * h
-        val anchorPx = IntArray(totalPixels)
-        anchor.getPixels(anchorPx, 0, w, 0, 0, w, h)
-
-        // Center-weighted accumulator (anchor weight = 2)
-        val accR = IntArray(totalPixels)
-        val accG = IntArray(totalPixels)
-        val accB = IntArray(totalPixels)
-        for (i in 0 until totalPixels) {
-            val px = anchorPx[i]
-            accR[i] = ((px shr 16) and 0xFF) * 2
-            accG[i] = ((px shr 8) and 0xFF) * 2
-            accB[i] = (px and 0xFF) * 2
-        }
-        var totalWeight = 2
-        var usedFrames = 1
-        val neighborPx = IntArray(totalPixels)
-
-        for (idx in 1 until frames.size) {
-            val nb = frames[idx]
-            if (nb.width == w && nb.height == h) {
-                nb.getPixels(neighborPx, 0, w, 0, 0, w, h)
-                if (isAlignedEnough(anchorPx, neighborPx, w, h)) {
-                    for (i in 0 until totalPixels) {
-                        val px = neighborPx[i]
-                        accR[i] += (px shr 16) and 0xFF
-                        accG[i] += (px shr 8) and 0xFF
-                        accB[i] += px and 0xFF
-                    }
-                    totalWeight += 1
-                    usedFrames++
-                }
-            }
-            nb.recycle()
-        }
-        anchor.recycle()
-
-        val outPx = IntArray(totalPixels)
-        for (i in 0 until totalPixels) {
-            val r = (accR[i] / totalWeight).coerceIn(0, 255)
-            val g = (accG[i] / totalWeight).coerceIn(0, 255)
-            val b = (accB[i] / totalWeight).coerceIn(0, 255)
-            outPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-        }
-
-        val outBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        outBmp.setPixels(outPx, 0, w, 0, 0, w, h)
-        Pair(outBmp, usedFrames)
-    }
-
-    /**
-     * Fast 32x32 grid check to reject neighbor frames with noticeable camera pan or subject motion.
-     */
-    private fun isAlignedEnough(anchor: IntArray, neighbor: IntArray, w: Int, h: Int): Boolean {
-        val stepX = max(1, w / 32)
-        val stepY = max(1, h / 32)
-        var diffSum = 0L
-        var count = 0L
-        var y = 0
-        while (y < h) {
+        for (y in 1 until h - 1) {
             val row = y * w
-            var x = 0
-            while (x < w) {
-                val p1 = anchor[row + x]
-                val p2 = neighbor[row + x]
-                val l1 = (77 * ((p1 shr 16) and 0xFF) + 150 * ((p1 shr 8) and 0xFF) + 29 * (p1 and 0xFF)) shr 8
-                val l2 = (77 * ((p2 shr 16) and 0xFF) + 150 * ((p2 shr 8) and 0xFF) + 29 * (p2 and 0xFF)) shr 8
-                diffSum += abs(l1 - l2)
-                count++
-                x += stepX
+            val up = (y - 1) * w
+            val dn = (y + 1) * w
+            for (x in 1 until w - 1) {
+                val c = src[row + x]
+                val u = src[up + x]
+                val d = src[dn + x]
+                val l = src[row + x - 1]
+                val r = src[row + x + 1]
+
+                val cr = (c shr 16) and 0xFF
+                val cg = (c shr 8) and 0xFF
+                val cb = c and 0xFF
+
+                val avgR = (((u shr 16) and 0xFF) + ((d shr 16) and 0xFF) + ((l shr 16) and 0xFF) + ((r shr 16) and 0xFF)) shr 2
+                val avgG = (((u shr 8) and 0xFF) + ((d shr 8) and 0xFF) + ((l shr 8) and 0xFF) + ((r shr 8) and 0xFF)) shr 2
+                val avgB = ((u and 0xFF) + (d and 0xFF) + (l and 0xFF) + (r and 0xFF)) shr 2
+
+                val diffR = cr - avgR
+                val diffG = cg - avgG
+                val diffB = cb - avgB
+
+                val outR = if (abs(diffR) > threshold) (cr + (diffR * amount).toInt()).coerceIn(0, 255) else cr
+                val outG = if (abs(diffG) > threshold) (cg + (diffG * amount).toInt()).coerceIn(0, 255) else cg
+                val outB = if (abs(diffB) > threshold) (cb + (diffB * amount).toInt()).coerceIn(0, 255) else cb
+
+                dst[row + x] = (0xFF shl 24) or (outR shl 16) or (outG shl 8) or outB
             }
-            y += stepY
         }
-        return count > 0 && (diffSum.toFloat() / count) < 18f
+
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.setPixels(dst, 0, w, 0, 0, w, h)
+        return out
     }
 
     private suspend fun scoreBitmap(

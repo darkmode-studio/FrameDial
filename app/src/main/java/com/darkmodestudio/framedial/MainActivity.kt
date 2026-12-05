@@ -24,11 +24,11 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.*
@@ -110,7 +110,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
     var isExporting by remember { mutableStateOf(false) }
     var scanProgress by remember { mutableFloatStateOf(0f) }
     var scanMode by remember { mutableStateOf(ScanMode.PORTRAIT_HERO) }
-    var crispStackEnabled by remember { mutableStateOf(true) }
+    var crispEnhanceEnabled by remember { mutableStateOf(true) }
 
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panX by remember { mutableFloatStateOf(0f) }
@@ -427,7 +427,6 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
 
         Spacer(Modifier.height(12.dp))
 
-        // Action Row: Crisp Stack Toggle + Capture PNG + Share
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -439,23 +438,23 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                     .neumorphic(
                         cornerRadius = 16.dp,
                         elevation = 5.dp,
-                        surfaceColor = if (crispStackEnabled) NeuColors.Surface else NeuColors.Background
+                        surfaceColor = if (crispEnhanceEnabled) NeuColors.Surface else NeuColors.Background
                     )
                     .clip(RoundedCornerShape(16.dp))
-                    .clickable { crispStackEnabled = !crispStackEnabled }
+                    .clickable { crispEnhanceEnabled = !crispEnhanceEnabled }
                     .padding(horizontal = 12.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Icon(
-                        Icons.Rounded.Layers,
-                        contentDescription = "Crisp Stack",
-                        tint = if (crispStackEnabled) NeuColors.AccentBlue else NeuColors.TextMuted,
+                        Icons.Rounded.AutoAwesome,
+                        contentDescription = "Crisp Enhance",
+                        tint = if (crispEnhanceEnabled) NeuColors.AccentBlue else NeuColors.TextMuted,
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        text = if (crispStackEnabled) "Crisp ON" else "Single",
-                        color = if (crispStackEnabled) NeuColors.AccentBlue else NeuColors.TextMuted,
+                        text = if (crispEnhanceEnabled) "Crisp ON" else "Raw",
+                        color = if (crispEnhanceEnabled) NeuColors.AccentBlue else NeuColors.TextMuted,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -472,20 +471,18 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                         val uri = videoUri ?: return@clickable
                         scope.launch {
                             isExporting = true
-                            val (bmp, stackedCount) = if (crispStackEnabled) {
-                                scanner.extractCrispStackFrame(uri, currentMs, meta)
-                            } else {
-                                Pair(scanner.extractFullResFrame(uri, currentMs), 1)
+                            val bmp = withContext(Dispatchers.Default) {
+                                if (crispEnhanceEnabled) scanner.extractCrispEnhancedFrame(uri, currentMs)
+                                else scanner.extractFullResFrame(uri, currentMs)
                             }
-                            val saved = bmp?.let { savePngToGallery(context, it, currentFrame, stackedCount > 1) }
+                            val saved = bmp?.let { savePngToGallery(context, it, currentFrame, crispEnhanceEnabled) }
                             bmp?.recycle()
                             isExporting = false
-                            val msg = when {
-                                saved == null -> "Capture failed"
-                                stackedCount > 1 -> "Saved Crisp F$currentFrame (${stackedCount}-frame stack)"
-                                else -> "Saved F$currentFrame PNG"
-                            }
-                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                context,
+                                if (saved != null) "Saved ${if (crispEnhanceEnabled) "Crisp " else ""}F$currentFrame PNG" else "Capture failed",
+                                Toast.LENGTH_SHORT
+                            ).show()
                         }
                     },
                 contentAlignment = Alignment.Center
@@ -509,12 +506,11 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                         val uri = videoUri ?: return@clickable
                         scope.launch {
                             isExporting = true
-                            val (bmp, stackedCount) = if (crispStackEnabled) {
-                                scanner.extractCrispStackFrame(uri, currentMs, meta)
-                            } else {
-                                Pair(scanner.extractFullResFrame(uri, currentMs), 1)
+                            val bmp = withContext(Dispatchers.Default) {
+                                if (crispEnhanceEnabled) scanner.extractCrispEnhancedFrame(uri, currentMs)
+                                else scanner.extractFullResFrame(uri, currentMs)
                             }
-                            val saved = bmp?.let { savePngToGallery(context, it, currentFrame, stackedCount > 1) }
+                            val saved = bmp?.let { savePngToGallery(context, it, currentFrame, crispEnhanceEnabled) }
                             bmp?.recycle()
                             isExporting = false
                             if (saved != null) {
