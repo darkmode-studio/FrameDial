@@ -6,7 +6,7 @@ plugins {
 
 android {
     namespace = "com.darkmodestudio.framedial"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.darkmodestudio.framedial"
