@@ -28,6 +28,7 @@ import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.*
@@ -109,6 +110,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
     var isExporting by remember { mutableStateOf(false) }
     var scanProgress by remember { mutableFloatStateOf(0f) }
     var scanMode by remember { mutableStateOf(ScanMode.PORTRAIT_HERO) }
+    var crispStackEnabled by remember { mutableStateOf(true) }
 
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panX by remember { mutableFloatStateOf(0f) }
@@ -213,7 +215,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                 Text("FrameDial", color = NeuColors.TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
                         .neumorphic(cornerRadius = 14.dp, elevation = 4.dp)
@@ -221,10 +223,10 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                         .clickable {
                             scanMode = if (scanMode == ScanMode.PORTRAIT_HERO) ScanMode.PURE_SHARPNESS else ScanMode.PORTRAIT_HERO
                         }
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
                 ) {
                     Text(
-                        text = if (scanMode == ScanMode.PORTRAIT_HERO) "Portrait Hero" else "Pure Sharp",
+                        text = if (scanMode == ScanMode.PORTRAIT_HERO) "Portrait" else "Sharp",
                         color = NeuColors.AccentBlue,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
@@ -425,10 +427,41 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
 
         Spacer(Modifier.height(12.dp))
 
+        // Action Row: Crisp Stack Toggle + Capture PNG + Share
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
+            Box(
+                modifier = Modifier
+                    .height(50.dp)
+                    .neumorphic(
+                        cornerRadius = 16.dp,
+                        elevation = 5.dp,
+                        surfaceColor = if (crispStackEnabled) NeuColors.Surface else NeuColors.Background
+                    )
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable { crispStackEnabled = !crispStackEnabled }
+                    .padding(horizontal = 12.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Icon(
+                        Icons.Rounded.Layers,
+                        contentDescription = "Crisp Stack",
+                        tint = if (crispStackEnabled) NeuColors.AccentBlue else NeuColors.TextMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = if (crispStackEnabled) "Crisp ON" else "Single",
+                        color = if (crispStackEnabled) NeuColors.AccentBlue else NeuColors.TextMuted,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -439,15 +472,20 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                         val uri = videoUri ?: return@clickable
                         scope.launch {
                             isExporting = true
-                            val fullBmp = scanner.extractFullResFrame(uri, currentMs)
-                            val saved = fullBmp?.let { savePngToGallery(context, it, currentFrame) }
-                            fullBmp?.recycle()
+                            val (bmp, stackedCount) = if (crispStackEnabled) {
+                                scanner.extractCrispStackFrame(uri, currentMs, meta)
+                            } else {
+                                Pair(scanner.extractFullResFrame(uri, currentMs), 1)
+                            }
+                            val saved = bmp?.let { savePngToGallery(context, it, currentFrame, stackedCount > 1) }
+                            bmp?.recycle()
                             isExporting = false
-                            Toast.makeText(
-                                context,
-                                if (saved != null) "Saved F$currentFrame PNG" else "Capture failed",
-                                Toast.LENGTH_SHORT
-                            ).show()
+                            val msg = when {
+                                saved == null -> "Capture failed"
+                                stackedCount > 1 -> "Saved Crisp F$currentFrame (${stackedCount}-frame stack)"
+                                else -> "Saved F$currentFrame PNG"
+                            }
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                         }
                     },
                 contentAlignment = Alignment.Center
@@ -471,9 +509,13 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                         val uri = videoUri ?: return@clickable
                         scope.launch {
                             isExporting = true
-                            val fullBmp = scanner.extractFullResFrame(uri, currentMs)
-                            val saved = fullBmp?.let { savePngToGallery(context, it, currentFrame) }
-                            fullBmp?.recycle()
+                            val (bmp, stackedCount) = if (crispStackEnabled) {
+                                scanner.extractCrispStackFrame(uri, currentMs, meta)
+                            } else {
+                                Pair(scanner.extractFullResFrame(uri, currentMs), 1)
+                            }
+                            val saved = bmp?.let { savePngToGallery(context, it, currentFrame, stackedCount > 1) }
+                            bmp?.recycle()
                             isExporting = false
                             if (saved != null) {
                                 val share = Intent(Intent.ACTION_SEND).apply {
@@ -496,10 +538,12 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
 private suspend fun savePngToGallery(
     context: android.content.Context,
     bitmap: Bitmap,
-    frameIndex: Int
+    frameIndex: Int,
+    isCrisp: Boolean
 ): Uri? = withContext(Dispatchers.IO) {
+    val prefix = if (isCrisp) "FrameDial_Crisp_F" else "FrameDial_F"
     val values = ContentValues().apply {
-        put(MediaStore.Images.Media.DISPLAY_NAME, "FrameDial_F${frameIndex}_${System.currentTimeMillis()}.png")
+        put(MediaStore.Images.Media.DISPLAY_NAME, "${prefix}${frameIndex}_${System.currentTimeMillis()}.png")
         put(MediaStore.Images.Media.MIME_TYPE, "image/png")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/FrameDial")
