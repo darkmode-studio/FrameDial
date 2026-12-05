@@ -8,7 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
-import android.util.LruCache
+import android.view.TextureView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -18,10 +18,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -33,24 +36,32 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.inspector.frame.FrameExtractor
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import com.darkmodestudio.framedial.engine.FrameSharpnessScanner
+import com.darkmodestudio.framedial.engine.PeakFrame
 import com.darkmodestudio.framedial.engine.ScanMode
-import com.darkmodestudio.framedial.engine.ScanResult
-import com.darkmodestudio.framedial.ui.components.RotaryFrameDial
+import com.darkmodestudio.framedial.engine.VideoMeta
+import com.darkmodestudio.framedial.ui.components.NeumorphicDial
+import com.darkmodestudio.framedial.ui.theme.NeuColors
+import com.darkmodestudio.framedial.ui.theme.neumorphic
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToLong
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -65,7 +76,7 @@ class MainActivity : ComponentActivity() {
         } else null
 
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            MaterialTheme(colorScheme = lightColorScheme(background = NeuColors.Background)) {
                 FrameDialStudioScreen(initialUri = sharedUri)
             }
         }
@@ -79,21 +90,28 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
     val scope = rememberCoroutineScope()
     val scanner = remember { FrameSharpnessScanner(context) }
 
-    var videoUri by remember { mutableStateOf(initialUri) }
-    var scanResult by remember { mutableStateOf<ScanResult?>(null) }
-    var scanProgress by remember { mutableFloatStateOf(0f) }
-    var isScanning by remember { mutableStateOf(false) }
-    var scanMode by remember { mutableStateOf(ScanMode.PORTRAIT_HERO) }
+    val exoPlayer = remember {
+        ExoPlayer.Builder(context).build().apply {
+            playWhenReady = false
+            volume = 0f
+        }
+    }
 
-    var currentFrame by remember { mutableIntStateOf(0) }
-    var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var videoUri by remember { mutableStateOf(initialUri) }
+    var meta by remember { mutableStateOf(VideoMeta(0L, 30f, 720, 1280)) }
+    var videoAspect by remember { mutableFloatStateOf(9f / 16f) }
+    var currentMs by remember { mutableLongStateOf(0L) }
+
+    var peaks by remember { mutableStateOf<List<PeakFrame>>(emptyList()) }
+    var isScanning by remember { mutableStateOf(false) }
+    var isRefiningLocal by remember { mutableStateOf(false) }
+    var isExporting by remember { mutableStateOf(false) }
+    var scanProgress by remember { mutableFloatStateOf(0f) }
+    var scanMode by remember { mutableStateOf(ScanMode.PORTRAIT_HERO) }
 
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panX by remember { mutableFloatStateOf(0f) }
     var panY by remember { mutableFloatStateOf(0f) }
-
-    val frameCache = remember { LruCache<Int, Bitmap>(30) }
-    var extractor by remember { mutableStateOf<FrameExtractor?>(null) }
 
     val picker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -104,89 +122,139 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
         }
     }
 
-    LaunchedEffect(videoUri, scanMode) {
-        val uri = videoUri ?: return@LaunchedEffect
-        frameCache.evictAll()
-        extractor?.close()
-        extractor = FrameExtractor.Builder(context, MediaItem.fromUri(uri)).build()
-
-        isScanning = true
-        scanProgress = 0f
-        val res = scanner.scanVideo(uri, mode = scanMode) { p -> scanProgress = p }
-        scanResult = res
-        isScanning = false
-
-        val bestFrame = res.heroPeaks.maxByOrNull { it.combinedScore }?.frameIndex ?: 0
-        currentFrame = bestFrame
-    }
-
-    LaunchedEffect(currentFrame, videoUri, scanResult) {
-        val ext = extractor ?: return@LaunchedEffect
-        val fps = scanResult?.fps ?: 30f
-        val cached = frameCache.get(currentFrame)
-        if (cached != null) {
-            previewBitmap = cached
-            return@LaunchedEffect
-        }
-        val tsMs = ((currentFrame / fps) * 1000L).toLong()
-        val bmp = withContext(Dispatchers.IO) {
-            runCatching { ext.getFrame(tsMs).get().bitmap }.getOrNull()
-        }
-        if (bmp != null) {
-            frameCache.put(currentFrame, bmp)
-            previewBitmap = bmp
-        }
-    }
-
     DisposableEffect(Unit) {
+        val listener = object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.height > 0 && videoSize.width > 0) {
+                    videoAspect = videoSize.width.toFloat() / videoSize.height.toFloat()
+                }
+            }
+        }
+        exoPlayer.addListener(listener)
         onDispose {
-            extractor?.close()
+            exoPlayer.removeListener(listener)
+            exoPlayer.release()
             scanner.close()
         }
     }
 
+    // Instant preview load + non-blocking fast adaptive peak scan
+    LaunchedEffect(videoUri, scanMode) {
+        val uri = videoUri ?: return@LaunchedEffect
+        val loadedMeta = withContext(Dispatchers.IO) { scanner.readMetadata(uri) }
+        meta = loadedMeta
+        currentMs = 0L
+
+        exoPlayer.setMediaItem(MediaItem.fromUri(uri))
+        exoPlayer.prepare()
+        exoPlayer.seekTo(0L)
+
+        isScanning = true
+        scanProgress = 0f
+        val found = scanner.scanQuickPeaks(uri, loadedMeta, scanMode) { p -> scanProgress = p }
+        peaks = found
+        isScanning = false
+
+        val best = found.maxByOrNull { it.sharpnessScore }
+        if (best != null) {
+            currentMs = best.timestampMs
+            exoPlayer.setSeekParameters(SeekParameters.EXACT)
+            exoPlayer.seekTo(best.timestampMs)
+        }
+    }
+
+    fun seekLive(newMs: Long, exact: Boolean) {
+        val clamped = newMs.coerceIn(0L, meta.durationMs.coerceAtLeast(0L))
+        currentMs = clamped
+        exoPlayer.setSeekParameters(if (exact) SeekParameters.EXACT else SeekParameters.CLOSEST_SYNC)
+        exoPlayer.seekTo(clamped)
+    }
+
+    val frameDurationMs = (1000f / meta.fps.coerceAtLeast(1f))
+    val currentFrame = (currentMs / frameDurationMs).toInt()
+    val totalSec = currentMs / 1000
+    val mins = totalSec / 60
+    val secs = totalSec % 60
+    val subMs = (currentMs % 1000) / 10
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF14161A))
+            .background(NeuColors.Background)
             .systemBarsPadding()
             .padding(horizontal = 16.dp, vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
+        // Header with Logo + Mode Toggle + Video Picker
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("FrameDial", color = Color(0xFFF0F4F8), fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = scanMode == ScanMode.PORTRAIT_HERO,
-                    onClick = {
-                        scanMode = if (scanMode == ScanMode.PORTRAIT_HERO) ScanMode.PURE_SHARPNESS else ScanMode.PORTRAIT_HERO
-                    },
-                    label = { Text(if (scanMode == ScanMode.PORTRAIT_HERO) "Portrait Hero" else "Pure Sharp") }
-                )
-                IconButton(onClick = {
-                    picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
-                }) {
-                    Icon(Icons.Rounded.VideoLibrary, contentDescription = "Pick Video", tint = Color(0xFF4CC9F0))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .neumorphic(cornerRadius = 12.dp, elevation = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_launcher_foreground),
+                        contentDescription = "FrameDial Logo",
+                        modifier = Modifier.size(34.dp)
+                    )
+                }
+                Text("FrameDial", color = NeuColors.TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .neumorphic(cornerRadius = 14.dp, elevation = 4.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable {
+                            scanMode = if (scanMode == ScanMode.PORTRAIT_HERO) ScanMode.PURE_SHARPNESS else ScanMode.PORTRAIT_HERO
+                        }
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        text = if (scanMode == ScanMode.PORTRAIT_HERO) "Portrait Hero" else "Pure Sharp",
+                        color = NeuColors.AccentBlue,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .neumorphic(cornerRadius = 12.dp, elevation = 4.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable {
+                            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Rounded.VideoLibrary, contentDescription = "Pick Video", tint = NeuColors.TextPrimary, modifier = Modifier.size(20.dp))
                 }
             }
         }
 
+        Spacer(Modifier.height(12.dp))
+
+        // Neumorphic Video Preview Card (live GPU TextureView)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .clip(RoundedCornerShape(20.dp))
-                .background(Color(0xFF0B0D10))
+                .neumorphic(cornerRadius = 22.dp, elevation = 6.dp)
+                .clip(RoundedCornerShape(22.dp))
+                .background(Color(0xFFDFE5EE))
                 .pointerInput(Unit) {
                     detectTransformGestures { _, pan, zoom, _ ->
                         zoomScale = (zoomScale * zoom).coerceIn(1f, 4f)
                         if (zoomScale > 1f) {
-                            panX += pan.x
-                            panY += pan.y
+                            panX += pan.x; panY += pan.y
                         } else {
                             panX = 0f; panY = 0f
                         }
@@ -194,13 +262,13 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                 },
             contentAlignment = Alignment.Center
         ) {
-            val bmp = previewBitmap
-            if (bmp != null) {
-                Image(
-                    bitmap = bmp.asImageBitmap(),
-                    contentDescription = "Video Frame",
-                    contentScale = ContentScale.Fit,
+            if (videoUri != null) {
+                AndroidView(
+                    factory = { ctx ->
+                        TextureView(ctx).also { tv -> exoPlayer.setVideoTextureView(tv) }
+                    },
                     modifier = Modifier
+                        .aspectRatio(videoAspect)
                         .fillMaxSize()
                         .graphicsLayer(
                             scaleX = zoomScale,
@@ -209,115 +277,216 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                             translationY = panY
                         )
                 )
-            } else if (videoUri == null) {
-                FilledTonalButton(onClick = {
-                    picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
-                }) {
-                    Text("Select Video to Scan")
+            } else {
+                Box(
+                    modifier = Modifier
+                        .neumorphic(cornerRadius = 16.dp, elevation = 5.dp, surfaceColor = NeuColors.AccentBlue)
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable {
+                            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                        }
+                        .padding(horizontal = 22.dp, vertical = 14.dp)
+                ) {
+                    Text("Select Video", color = Color.White, fontWeight = FontWeight.SemiBold)
                 }
             }
 
-            if (isScanning) {
+            if (isScanning || isRefiningLocal) {
                 LinearProgressIndicator(
-                    progress = { scanProgress },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
+                    progress = { if (isRefiningLocal) 0.5f else scanProgress },
+                    color = NeuColors.AccentBlue,
+                    trackColor = NeuColors.TrackInset,
+                    modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                 )
             }
         }
 
         Spacer(Modifier.height(12.dp))
 
-        val peaks = scanResult?.heroPeaks.orEmpty()
+        // Timecode + Peak Jump + Local +/-1s Refine Row
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            OutlinedButton(
-                enabled = peaks.isNotEmpty(),
-                onClick = {
-                    val prev = peaks.lastOrNull { it.frameIndex < currentFrame } ?: peaks.last()
-                    currentFrame = prev.frameIndex
-                }
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .neumorphic(cornerRadius = 20.dp, elevation = 4.dp)
+                    .clip(CircleShape)
+                    .clickable(enabled = peaks.isNotEmpty()) {
+                        val prev = peaks.lastOrNull { it.timestampMs < currentMs - 150L } ?: peaks.last()
+                        seekLive(prev.timestampMs, exact = true)
+                    },
+                contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Rounded.ChevronLeft, contentDescription = null)
-                Text("Prev Peak")
+                Icon(Icons.Rounded.ChevronLeft, contentDescription = "Prev Peak", tint = NeuColors.TextPrimary)
             }
 
-            Text(
-                text = if (peaks.isNotEmpty()) "${peaks.size} Blur-Free Peaks" else "Ready",
-                color = Color(0xFFFFBE3C),
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium
-            )
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = String.format("%02d:%02d.%02d  •  F%d", mins, secs, subMs, currentFrame),
+                    color = NeuColors.TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace
+                )
+                Text(
+                    text = if (peaks.isNotEmpty()) "${peaks.size} Shake-Free Peaks" else "Tap Select Video",
+                    color = NeuColors.AccentBlue,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
 
-            OutlinedButton(
-                enabled = peaks.isNotEmpty(),
-                onClick = {
-                    val next = peaks.firstOrNull { it.frameIndex > currentFrame } ?: peaks.first()
-                    currentFrame = next.frameIndex
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .neumorphic(cornerRadius = 20.dp, elevation = 4.dp)
+                        .clip(CircleShape)
+                        .clickable(enabled = videoUri != null && !isRefiningLocal) {
+                            val uri = videoUri ?: return@clickable
+                            scope.launch {
+                                isRefiningLocal = true
+                                val best = scanner.findBestInLocalWindow(uri, currentMs, meta, scanMode)
+                                isRefiningLocal = false
+                                if (best != null) {
+                                    seekLive(best.timestampMs, exact = true)
+                                    Toast.makeText(context, "Locked sharpest frame F${best.frameIndex}", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Rounded.AutoFixHigh, contentDescription = "Pinpoint ±1s", tint = NeuColors.AccentBlue, modifier = Modifier.size(18.dp))
                 }
-            ) {
-                Text("Next Peak")
-                Icon(Icons.Rounded.ChevronRight, contentDescription = null)
+
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .neumorphic(cornerRadius = 20.dp, elevation = 4.dp)
+                        .clip(CircleShape)
+                        .clickable(enabled = peaks.isNotEmpty()) {
+                            val next = peaks.firstOrNull { it.timestampMs > currentMs + 150L } ?: peaks.first()
+                            seekLive(next.timestampMs, exact = true)
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Rounded.ChevronRight, contentDescription = "Next Peak", tint = NeuColors.TextPrimary)
+                }
             }
         }
 
-        Spacer(Modifier.height(8.dp))
-
-        RotaryFrameDial(
-            currentFrame = currentFrame,
-            totalFrames = scanResult?.totalFrames ?: 1,
-            fps = scanResult?.fps ?: 30f,
-            normalizedScores = scanResult?.allNormalizedScores.orEmpty(),
-            onFrameChanged = { currentFrame = it }
+        // Neumorphic Timeline Slider
+        Slider(
+            value = currentMs.toFloat(),
+            onValueChange = { seekLive(it.roundToLong(), exact = false) },
+            onValueChangeFinished = { seekLive(currentMs, exact = true) },
+            valueRange = 0f..meta.durationMs.coerceAtLeast(1L).toFloat(),
+            colors = SliderDefaults.colors(
+                thumbColor = NeuColors.Surface,
+                activeTrackColor = NeuColors.AccentBlue,
+                inactiveTrackColor = NeuColors.TrackInset
+            ),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp)
         )
+
+        // Dual Rotary Dials: Left = Seconds (Coarse), Right = Frames (Fine 33ms)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            NeumorphicDial(
+                title = "SECONDS",
+                valueText = String.format("%02d:%02d", mins, secs),
+                degreesPerStep = 24f, // 15s per full turn, 1s per haptic tick
+                accentColor = NeuColors.AccentBlue,
+                onStepDelta = { secDelta ->
+                    seekLive(currentMs + secDelta * 1000L, exact = false)
+                },
+                onDragFinished = { seekLive(currentMs, exact = true) }
+            )
+
+            NeumorphicDial(
+                title = "FRAMES",
+                valueText = "F$currentFrame",
+                degreesPerStep = 12f, // 30 frames per full turn, 1 frame per haptic tick
+                accentColor = NeuColors.AccentAmber,
+                onStepDelta = { frameDelta ->
+                    val deltaMs = (frameDelta * frameDurationMs).roundToLong()
+                    seekLive(currentMs + deltaMs, exact = true)
+                }
+            )
+        }
 
         Spacer(Modifier.height(12.dp))
 
+        // Neumorphic Action Buttons (Capture PNG + Share)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Button(
-                modifier = Modifier.weight(1f).height(52.dp),
-                enabled = previewBitmap != null,
-                onClick = {
-                    val bmp = previewBitmap ?: return@Button
-                    scope.launch {
-                        val savedUri = savePngToGallery(context, bmp, currentFrame)
-                        Toast.makeText(
-                            context,
-                            if (savedUri != null) "Saved F$currentFrame PNG" else "Save failed",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(50.dp)
+                    .neumorphic(cornerRadius = 16.dp, elevation = 5.dp, surfaceColor = NeuColors.AccentBlue)
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable(enabled = videoUri != null && !isExporting) {
+                        val uri = videoUri ?: return@clickable
+                        scope.launch {
+                            isExporting = true
+                            val fullBmp = scanner.extractFullResFrame(uri, currentMs)
+                            val saved = fullBmp?.let { savePngToGallery(context, it, currentFrame) }
+                            fullBmp?.recycle()
+                            isExporting = false
+                            Toast.makeText(
+                                context,
+                                if (saved != null) "Saved F$currentFrame PNG" else "Capture failed",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    },
+                contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Rounded.CameraAlt, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text("Capture PNG")
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (isExporting) {
+                        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Rounded.CameraAlt, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
+                    }
+                    Text("Capture PNG", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                }
             }
 
-            FilledTonalButton(
-                modifier = Modifier.height(52.dp),
-                enabled = previewBitmap != null,
-                onClick = {
-                    val bmp = previewBitmap ?: return@FilledTonalButton
-                    scope.launch {
-                        val savedUri = savePngToGallery(context, bmp, currentFrame) ?: return@launch
-                        val share = Intent(Intent.ACTION_SEND).apply {
-                            type = "image/png"
-                            putExtra(Intent.EXTRA_STREAM, savedUri)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            Box(
+                modifier = Modifier
+                    .size(50.dp)
+                    .neumorphic(cornerRadius = 16.dp, elevation = 5.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable(enabled = videoUri != null && !isExporting) {
+                        val uri = videoUri ?: return@clickable
+                        scope.launch {
+                            isExporting = true
+                            val fullBmp = scanner.extractFullResFrame(uri, currentMs)
+                            val saved = fullBmp?.let { savePngToGallery(context, it, currentFrame) }
+                            fullBmp?.recycle()
+                            isExporting = false
+                            if (saved != null) {
+                                val share = Intent(Intent.ACTION_SEND).apply {
+                                    type = "image/png"
+                                    putExtra(Intent.EXTRA_STREAM, saved)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                context.startActivity(Intent.createChooser(share, "Send to Studio"))
+                            }
                         }
-                        context.startActivity(Intent.createChooser(share, "Send to Studio"))
-                    }
-                }
+                    },
+                contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Rounded.Share, contentDescription = "Share")
+                Icon(Icons.Rounded.Share, contentDescription = "Share", tint = NeuColors.TextPrimary, modifier = Modifier.size(20.dp))
             }
         }
     }

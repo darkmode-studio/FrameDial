@@ -4,6 +4,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -11,8 +13,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -21,6 +25,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.darkmodestudio.framedial.ui.theme.NeuColors
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -28,102 +33,144 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 @Composable
-fun RotaryFrameDial(
-    currentFrame: Int,
-    totalFrames: Int,
-    fps: Float,
-    normalizedScores: List<Float>,
-    onFrameChanged: (Int) -> Unit,
+fun NeumorphicDial(
+    title: String,
+    valueText: String,
+    degreesPerStep: Float,
+    accentColor: Color,
+    onStepDelta: (Int) -> Unit,
+    onDragFinished: () -> Unit = {},
     modifier: Modifier = Modifier,
-    dialSize: Dp = 216.dp,
-    degreesPerFrame: Float = 12f
+    dialSize: Dp = 148.dp
 ) {
     val haptic = LocalHapticFeedback.current
-    var accumulatedDegrees by remember { mutableFloatStateOf(currentFrame * degreesPerFrame) }
+    var visualAngleDeg by remember { mutableFloatStateOf(0f) }
+    var pendingDeg by remember { mutableFloatStateOf(0f) }
     var lastTouchAngle by remember { mutableStateOf<Float?>(null) }
 
-    val expectedDegrees = currentFrame * degreesPerFrame
-    if (lastTouchAngle == null && kotlin.math.abs(accumulatedDegrees - expectedDegrees) > degreesPerFrame) {
-        accumulatedDegrees = expectedDegrees
-    }
-
-    Box(
-        modifier = modifier
-            .size(dialSize)
-            .pointerInput(totalFrames, degreesPerFrame) {
-                val center = Offset(size.width / 2f, size.height / 2f)
-                detectDragGestures(
-                    onDragStart = { offset -> lastTouchAngle = atan2(offset.y - center.y, offset.x - center.x) },
-                    onDragEnd = { lastTouchAngle = null },
-                    onDragCancel = { lastTouchAngle = null },
-                    onDrag = { change, _ ->
-                        change.consume()
-                        val newAngle = atan2(change.position.y - center.y, change.position.x - center.x)
-                        val prevAngle = lastTouchAngle ?: newAngle
-                        var deltaRad = newAngle - prevAngle
-                        if (deltaRad > PI) deltaRad -= (2 * PI).toFloat()
-                        if (deltaRad < -PI) deltaRad += (2 * PI).toFloat()
-
-                        val deltaDeg = Math.toDegrees(deltaRad.toDouble()).toFloat()
-                        val maxDeg = (totalFrames - 1).coerceAtLeast(0) * degreesPerFrame
-                        accumulatedDegrees = (accumulatedDegrees + deltaDeg).coerceIn(0f, maxDeg)
-
-                        val targetFrame = (accumulatedDegrees / degreesPerFrame).roundToInt().coerceIn(0, (totalFrames - 1).coerceAtLeast(0))
-                        if (targetFrame != currentFrame) {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onFrameChanged(targetFrame)
-                        }
-                        lastTouchAngle = newAngle
-                    }
-                )
-            },
-        contentAlignment = Alignment.Center
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Canvas(modifier = Modifier.matchParentSize()) {
-            val radius = size.minDimension / 2f
-            val center = Offset(size.width / 2f, size.height / 2f)
-            val tickCount = 60
-            val dialRotationDeg = accumulatedDegrees % 360f
+        Box(
+            modifier = Modifier
+                .size(dialSize)
+                .pointerInput(degreesPerStep) {
+                    val center = Offset(size.width / 2f, size.height / 2f)
+                    detectDragGestures(
+                        onDragStart = { offset ->
+                            lastTouchAngle = atan2(offset.y - center.y, offset.x - center.x)
+                        },
+                        onDragEnd = {
+                            lastTouchAngle = null
+                            pendingDeg = 0f
+                            onDragFinished()
+                        },
+                        onDragCancel = {
+                            lastTouchAngle = null
+                            pendingDeg = 0f
+                            onDragFinished()
+                        },
+                        onDrag = { change, _ ->
+                            change.consume()
+                            val newAngle = atan2(change.position.y - center.y, change.position.x - center.x)
+                            val prevAngle = lastTouchAngle ?: newAngle
+                            var deltaRad = newAngle - prevAngle
+                            if (deltaRad > PI) deltaRad -= (2 * PI).toFloat()
+                            if (deltaRad < -PI) deltaRad += (2 * PI).toFloat()
 
-            for (i in 0 until tickCount) {
-                val angleRad = Math.toRadians((i * (360.0 / tickCount)) - 90.0)
-                val frameOffset = i - (tickCount / 2)
-                val sampleIdx = (currentFrame + frameOffset).coerceIn(0, normalizedScores.lastIndex.coerceAtLeast(0))
-                val score = normalizedScores.getOrElse(sampleIdx) { 0f }
-                val isCenter = i == 0
-                val tickLen = if (isCenter) 14.dp.toPx() else (5.dp.toPx() + score * 7.dp.toPx())
-                val tickColor = when {
-                    isCenter -> Color(0xFF4CC9F0)
-                    score >= 0.75f -> Color(0xFFFFBE3C)
-                    else -> Color(0xFF5A6270).copy(alpha = 0.45f + score * 0.45f)
+                            val deltaDeg = Math.toDegrees(deltaRad.toDouble()).toFloat()
+                            visualAngleDeg += deltaDeg
+                            pendingDeg += deltaDeg
+
+                            val steps = (pendingDeg / degreesPerStep).toInt()
+                            if (steps != 0) {
+                                pendingDeg -= steps * degreesPerStep
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onStepDelta(steps)
+                            }
+                            lastTouchAngle = newAngle
+                        }
+                    )
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(modifier = Modifier.matchParentSize()) {
+                val radius = size.minDimension / 2f
+                val center = Offset(size.width / 2f, size.height / 2f)
+
+                // Outer neumorphic dot ring (matching reference knob)
+                val dotCount = 16
+                val dotRingRadius = radius - 5.dp.toPx()
+                for (i in 0 until dotCount) {
+                    val a = Math.toRadians((i * (360.0 / dotCount)) - 90.0)
+                    val dotPos = Offset(
+                        center.x + dotRingRadius * cos(a).toFloat(),
+                        center.y + dotRingRadius * sin(a).toFloat()
+                    )
+                    val isTop = i == 0
+                    drawCircle(
+                        color = if (isTop) accentColor else NeuColors.TextMuted.copy(alpha = 0.45f),
+                        radius = if (isTop) 3.dp.toPx() else 2.dp.toPx(),
+                        center = dotPos
+                    )
                 }
-                val rOuter = radius - 4.dp.toPx()
-                val rInner = rOuter - tickLen
+
+                // Raised neumorphic knob disk with dual light/dark shadows
+                val knobRadius = radius - 16.dp.toPx()
+                val shadowOffset = 6.dp.toPx()
+                val shadowBlur = 11.dp.toPx()
+
+                drawIntoCanvas { canvas ->
+                    val lightPaint = Paint().apply {
+                        asFrameworkPaint().apply {
+                            isAntiAlias = true
+                            color = NeuColors.Surface.toArgb()
+                            setShadowLayer(shadowBlur, -shadowOffset, -shadowOffset, NeuColors.LightShadow.toArgb())
+                        }
+                    }
+                    canvas.drawCircle(center, knobRadius, lightPaint)
+
+                    val darkPaint = Paint().apply {
+                        asFrameworkPaint().apply {
+                            isAntiAlias = true
+                            color = NeuColors.Surface.toArgb()
+                            setShadowLayer(shadowBlur, shadowOffset, shadowOffset, NeuColors.DarkShadow.toArgb())
+                        }
+                    }
+                    canvas.drawCircle(center, knobRadius, darkPaint)
+                }
+
+                // Rotating pill indicator notch
+                val angleRad = Math.toRadians((visualAngleDeg - 90f).toDouble())
+                val rOuter = knobRadius - 8.dp.toPx()
+                val rInner = knobRadius - 17.dp.toPx()
                 drawLine(
-                    color = tickColor,
+                    color = accentColor,
                     start = Offset(center.x + rInner * cos(angleRad).toFloat(), center.y + rInner * sin(angleRad).toFloat()),
                     end = Offset(center.x + rOuter * cos(angleRad).toFloat(), center.y + rOuter * sin(angleRad).toFloat()),
-                    strokeWidth = if (isCenter) 3.dp.toPx() else 1.8.dp.toPx(),
+                    strokeWidth = 3.5.dp.toPx(),
                     cap = StrokeCap.Round
                 )
             }
 
-            val bodyRadius = radius - 24.dp.toPx()
-            drawCircle(color = Color(0xFF1E222A), radius = bodyRadius, center = center)
-            drawCircle(color = Color(0xFF343B48), radius = bodyRadius, center = center, style = Stroke(width = 1.5.dp.toPx()))
-            val knobAngle = Math.toRadians((dialRotationDeg - 90f).toDouble())
-            val knobDist = bodyRadius - 16.dp.toPx()
-            drawCircle(
-                color = Color(0xFF4CC9F0),
-                radius = 5.dp.toPx(),
-                center = Offset(center.x + knobDist * cos(knobAngle).toFloat(), center.y + knobDist * sin(knobAngle).toFloat())
-            )
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = valueText,
+                    color = NeuColors.TextPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
         }
-
-        val seconds = if (fps > 0f) currentFrame / fps else 0f
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("F$currentFrame", color = Color(0xFFF0F4F8), fontSize = 20.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace)
-            Text(String.format("%.2fs", seconds), color = Color(0xFF9AA4B2), fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = title,
+            color = NeuColors.TextMuted,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 1.2.sp
+        )
     }
 }

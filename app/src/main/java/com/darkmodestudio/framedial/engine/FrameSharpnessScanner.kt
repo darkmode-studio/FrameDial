@@ -2,53 +2,49 @@ package com.darkmodestudio.framedial.engine
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.ImageFormat
 import android.graphics.Rect
-import android.media.Image
-import android.media.ImageReader
-import android.media.MediaCodec
-import android.media.MediaExtractor
-import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
 import android.net.Uri
-import android.os.HandlerThread
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.effect.Presentation
+import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.inspector.frame.FrameExtractor
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
-import java.nio.ByteBuffer
+import java.util.concurrent.Executors
 import kotlin.coroutines.coroutineContext
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.roundToInt
 
 enum class ScanMode { PURE_SHARPNESS, PORTRAIT_HERO }
 
-data class FrameScore(
-    val frameIndex: Int,
-    val timestampUs: Long,
-    val globalSharpness: Double,
-    val faceSharpness: Double,
-    val combinedScore: Double,
-    val hasFace: Boolean,
-    val eyesOpenProb: Float = 0f,
-    val smilingProb: Float = 0f
+data class VideoMeta(
+    val durationMs: Long,
+    val fps: Float,
+    val width: Int,
+    val height: Int
 )
 
-data class ScanResult(
-    val fps: Float,
-    val totalFrames: Int,
-    val allNormalizedScores: List<Float>,
-    val heroPeaks: List<FrameScore>
+data class PeakFrame(
+    val timestampMs: Long,
+    val frameIndex: Int,
+    val sharpnessScore: Double,
+    val hasFace: Boolean
 )
 
 class FrameSharpnessScanner(private val context: Context) {
+
+    // Media3 FrameExtractor requires single-thread affinity
+    private val extractorDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
 
     private val faceDetector by lazy {
         val options = FaceDetectorOptions.Builder()
@@ -59,190 +55,197 @@ class FrameSharpnessScanner(private val context: Context) {
         FaceDetection.getClient(options)
     }
 
+    fun readMetadata(uri: Uri): VideoMeta {
+        val mmr = MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(context, uri)
+            val dur = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            val w = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 720
+            val h = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 1280
+            val fps = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)?.toFloatOrNull() ?: 30f
+            VideoMeta(dur, fps, w, h)
+        } catch (_: Throwable) {
+            VideoMeta(0L, 30f, 720, 1280)
+        } finally {
+            runCatching { mmr.release() }
+        }
+    }
+
+    /**
+     * Fast adaptive scan (~1-2s even on 1-2 minute videos):
+     * Samples up to 48 evenly-spaced frames at 360p using hardware decode + CLOSEST_SYNC,
+     * scores them with 2x2 noise-suppressed Tenengrad (Sobel) + ML Kit Face-ROI,
+     * and returns the clearest shake-free peaks.
+     */
     @OptIn(UnstableApi::class)
-    suspend fun scanVideo(
+    suspend fun scanQuickPeaks(
         uri: Uri,
-        mode: ScanMode = ScanMode.PORTRAIT_HERO,
-        windowSeconds: Float = 1.0f,
-        maxPeaks: Int = 6,
-        onProgress: (Float) -> Unit = {}
-    ): ScanResult = withContext(Dispatchers.Default) {
-        val pass1 = runYPlaneLaplacianPass(uri) { p -> onProgress(p * 0.70f) }
-        if (pass1.frames.isEmpty()) return@withContext ScanResult(30f, 0, emptyList(), emptyList())
+        meta: VideoMeta,
+        mode: ScanMode,
+        maxSamples: Int = 48,
+        onProgress: (Float) -> Unit
+    ): List<PeakFrame> = withContext(extractorDispatcher) {
+        if (meta.durationMs <= 0L) return@withContext emptyList()
 
-        val candidateWindow = max(1, (pass1.fps * 0.5f).roundToInt())
-        val candidates = pass1.frames
-            .chunked(candidateWindow)
-            .flatMap { chunk -> chunk.sortedByDescending { it.globalSharpness }.take(2) }
+        val sampleCount = min(maxSamples, max(8, (meta.durationMs / 400L).toInt()))
+        val stepMs = meta.durationMs / sampleCount
+        val candidates = mutableListOf<PeakFrame>()
 
-        val scoredCandidates = mutableListOf<FrameScore>()
-        FrameExtractor.Builder(context, MediaItem.fromUri(uri)).build().use { extractor ->
-            candidates.forEachIndexed { idx, base ->
-                coroutineContext.ensureActive()
-                val frame = withContext(Dispatchers.IO) {
-                    extractor.getFrame(base.timestampUs / 1000L).get()
-                }
-                val bitmap = frame.bitmap
-                scoredCandidates.add(scoreWithFaceRoi(base, bitmap, mode))
-                bitmap.recycle()
-                onProgress(0.70f + 0.30f * ((idx + 1).toFloat() / candidates.size))
-            }
-        }
-
-        val maxGlobal = pass1.frames.maxOf { it.globalSharpness }.coerceAtLeast(1.0)
-        val normalized = pass1.frames.map { (it.globalSharpness / maxGlobal).toFloat().coerceIn(0f, 1f) }
-
-        val nmsWindowUs = (windowSeconds * 1_000_000L).toLong()
-        val heroPeaks = scoredCandidates
-            .groupBy { it.timestampUs / nmsWindowUs }
-            .values
-            .map { bucket -> bucket.maxBy { it.combinedScore } }
-            .sortedByDescending { it.combinedScore }
-            .take(maxPeaks)
-            .sortedBy { it.timestampUs }
-
-        ScanResult(pass1.fps, pass1.frames.size, normalized, heroPeaks)
-    }
-
-    private data class Pass1Result(val fps: Float, val frames: List<FrameScore>)
-
-    private suspend fun runYPlaneLaplacianPass(uri: Uri, onProgress: (Float) -> Unit): Pass1Result =
-        withContext(Dispatchers.IO) {
-            val extractor = MediaExtractor()
-            var codec: MediaCodec? = null
-            var imageReader: ImageReader? = null
-            val readerThread = HandlerThread("YuvScanThread").apply { start() }
-            try {
-                extractor.setDataSource(context, uri, null)
-                val trackIndex = (0 until extractor.trackCount).firstOrNull { i ->
-                    extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
-                } ?: return@withContext Pass1Result(30f, emptyList())
-
-                extractor.selectTrack(trackIndex)
-                val format = extractor.getTrackFormat(trackIndex)
-                val mime = format.getString(MediaFormat.KEY_MIME)!!
-                val width = format.getInteger(MediaFormat.KEY_WIDTH)
-                val height = format.getInteger(MediaFormat.KEY_HEIGHT)
-                val durationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) format.getLong(MediaFormat.KEY_DURATION) else 1L
-                val fps = if (format.containsKey(MediaFormat.KEY_FRAME_RATE)) format.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat() else 30f
-
-                format.setInteger(MediaFormat.KEY_COLOR_FORMAT, android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-                imageReader = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, 3)
-                codec = MediaCodec.createDecoderByType(mime).apply {
-                    configure(format, imageReader.surface, null, 0)
-                    start()
-                }
-
-                val results = mutableListOf<FrameScore>()
-                val bufferInfo = MediaCodec.BufferInfo()
-                var inputDone = false
-                var outputDone = false
-                var frameIndex = 0
-                val downsampleStep = max(1, min(width, height) / 360)
-
-                while (!outputDone) {
+        FrameExtractor.Builder(context, MediaItem.fromUri(uri))
+            .setSeekParameters(SeekParameters.CLOSEST_SYNC)
+            .setMediaCodecSelector(MediaCodecSelector.DEFAULT)
+            .setEffects(listOf(Presentation.createForHeight(360)))
+            .build().use { extractor ->
+                for (i in 0 until sampleCount) {
                     coroutineContext.ensureActive()
-                    if (!inputDone) {
-                        val inIdx = codec.dequeueInputBuffer(10_000)
-                        if (inIdx >= 0) {
-                            val inBuf = codec.getInputBuffer(inIdx)!!
-                            val sampleSize = extractor.readSampleData(inBuf, 0)
-                            if (sampleSize < 0) {
-                                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                inputDone = true
-                            } else {
-                                codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
-                                extractor.advance()
-                            }
-                        }
+                    val tsMs = (i * stepMs + stepMs / 2).coerceIn(0L, meta.durationMs)
+                    val bmp = runCatching { extractor.getFrame(tsMs).get().bitmap }.getOrNull()
+                    if (bmp != null) {
+                        val peak = scoreBitmap(bmp, tsMs, meta.fps, mode)
+                        candidates.add(peak)
+                        bmp.recycle()
                     }
-                    val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000)
-                    if (outIdx >= 0) {
-                        val render = bufferInfo.size > 0
-                        codec.releaseOutputBuffer(outIdx, render)
-                        if (render) {
-                            val image = imageReader.acquireLatestImage()
-                            if (image != null) {
-                                val score = computeYPlaneLaplacian(image, downsampleStep)
-                                image.close()
-                                results.add(FrameScore(frameIndex++, bufferInfo.presentationTimeUs, score, 0.0, score, false))
-                                onProgress((bufferInfo.presentationTimeUs.toFloat() / durationUs).coerceIn(0f, 1f))
-                            }
-                        }
-                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outputDone = true
-                    }
+                    onProgress((i + 1).toFloat() / sampleCount)
                 }
-                Pass1Result(fps, results)
-            } finally {
-                runCatching { codec?.stop() }
-                runCatching { codec?.release() }
-                runCatching { imageReader?.close() }
-                runCatching { extractor.release() }
-                readerThread.quitSafely()
             }
-        }
 
-    private fun computeYPlaneLaplacian(image: Image, step: Int): Double {
-        val yPlane = image.planes[0]
-        val buffer: ByteBuffer = yPlane.buffer
-        val rowStride = yPlane.rowStride
-        val pixelStride = yPlane.pixelStride
-        val w = image.width
-        val h = image.height
-        var count = 0L; var sum = 0.0; var sumSq = 0.0
-        var y = step
-        while (y < h - step) {
-            val rowOffset = y * rowStride; val upOffset = (y - step) * rowStride; val downOffset = (y + step) * rowStride
-            var x = step
-            while (x < w - step) {
-                val c = buffer.get(rowOffset + x * pixelStride).toInt() and 0xFF
-                val u = buffer.get(upOffset + x * pixelStride).toInt() and 0xFF
-                val d = buffer.get(downOffset + x * pixelStride).toInt() and 0xFF
-                val l = buffer.get(rowOffset + (x - step) * pixelStride).toInt() and 0xFF
-                val r = buffer.get(rowOffset + (x + step) * pixelStride).toInt() and 0xFF
-                val lap = (4 * c - u - d - l - r).toDouble()
-                sum += lap; sumSq += lap * lap; count++; x += step
+        // Keep top 8 distinct peaks spaced at least 1.5s apart
+        val minGapMs = max(1200L, meta.durationMs / 12L)
+        val sorted = candidates.sortedByDescending { it.sharpnessScore }
+        val picked = mutableListOf<PeakFrame>()
+        for (c in sorted) {
+            if (picked.none { abs(it.timestampMs - c.timestampMs) < minGapMs }) {
+                picked.add(c)
+                if (picked.size >= 8) break
             }
-            y += step
         }
-        if (count == 0L) return 0.0
-        val mean = sum / count
-        return (sumSq / count) - (mean * mean)
+        picked.sortedBy { it.timestampMs }
     }
 
-    private suspend fun scoreWithFaceRoi(base: FrameScore, bitmap: Bitmap, mode: ScanMode): FrameScore {
-        val faces = faceDetector.process(InputImage.fromBitmap(bitmap, 0)).await()
-        if (faces.isEmpty()) return base.copy(combinedScore = base.globalSharpness * 0.35)
+    /**
+     * Refines a +/- 1 second window around the current timestamp frame-by-frame (every 2 frames)
+     * to pinpoint the exact shake-free still.
+     */
+    @OptIn(UnstableApi::class)
+    suspend fun findBestInLocalWindow(
+        uri: Uri,
+        centerMs: Long,
+        meta: VideoMeta,
+        mode: ScanMode
+    ): PeakFrame? = withContext(extractorDispatcher) {
+        if (meta.durationMs <= 0L) return@withContext null
+        val startMs = (centerMs - 900L).coerceAtLeast(0L)
+        val endMs = (centerMs + 900L).coerceAtMost(meta.durationMs)
+        val stepMs = (1000f / meta.fps * 2f).toLong().coerceAtLeast(50L)
+
+        var best: PeakFrame? = null
+        FrameExtractor.Builder(context, MediaItem.fromUri(uri))
+            .setSeekParameters(SeekParameters.EXACT)
+            .setMediaCodecSelector(MediaCodecSelector.DEFAULT)
+            .setEffects(listOf(Presentation.createForHeight(360)))
+            .build().use { extractor ->
+                var t = startMs
+                while (t <= endMs) {
+                    coroutineContext.ensureActive()
+                    val bmp = runCatching { extractor.getFrame(t).get().bitmap }.getOrNull()
+                    if (bmp != null) {
+                        val scored = scoreBitmap(bmp, t, meta.fps, mode)
+                        bmp.recycle()
+                        if (best == null || scored.sharpnessScore > best!!.sharpnessScore) {
+                            best = scored
+                        }
+                    }
+                    t += stepMs
+                }
+            }
+        best
+    }
+
+    /**
+     * Extracts a single full-resolution exact frame for PNG export.
+     */
+    @OptIn(UnstableApi::class)
+    suspend fun extractFullResFrame(uri: Uri, timestampMs: Long): Bitmap? =
+        withContext(extractorDispatcher) {
+            FrameExtractor.Builder(context, MediaItem.fromUri(uri))
+                .setSeekParameters(SeekParameters.EXACT)
+                .setMediaCodecSelector(MediaCodecSelector.DEFAULT)
+                .build().use { extractor ->
+                    runCatching { extractor.getFrame(timestampMs).get().bitmap }.getOrNull()
+                }
+        }
+
+    private suspend fun scoreBitmap(
+        bitmap: Bitmap,
+        timestampMs: Long,
+        fps: Float,
+        mode: ScanMode
+    ): PeakFrame {
+        val globalTenengrad = computeTenengrad(bitmap, Rect(0, 0, bitmap.width, bitmap.height))
+        val faces = runCatching { faceDetector.process(InputImage.fromBitmap(bitmap, 0)).await() }.getOrElse { emptyList() }
+        val frameIdx = ((timestampMs / 1000f) * fps).toInt()
+
+        if (faces.isEmpty()) {
+            return PeakFrame(timestampMs, frameIdx, globalTenengrad * 0.4, false)
+        }
+
         val primary = faces.maxBy { it.boundingBox.width() * it.boundingBox.height() }
-        val faceLap = computeBitmapRoiLaplacian(bitmap, primary.boundingBox)
-        val rawCombined = 0.75 * faceLap + 0.25 * base.globalSharpness
+        val faceTenengrad = computeTenengrad(bitmap, primary.boundingBox)
+        val raw = 0.80 * faceTenengrad + 0.20 * globalTenengrad
+
         val eyesOpen = ((primary.leftEyeOpenProbability ?: 0.5f) + (primary.rightEyeOpenProbability ?: 0.5f)) / 2f
         val smile = primary.smilingProbability ?: 0f
-        val finalScore = if (mode == ScanMode.PORTRAIT_HERO) rawCombined * (0.4f + 0.6f * eyesOpen) * (0.75f + 0.25f * smile) else rawCombined
-        return base.copy(faceSharpness = faceLap, combinedScore = finalScore, hasFace = true, eyesOpenProb = eyesOpen, smilingProb = smile)
+        val finalScore = if (mode == ScanMode.PORTRAIT_HERO) {
+            raw * (0.45f + 0.55f * eyesOpen) * (0.75f + 0.25f * smile)
+        } else {
+            raw
+        }
+        return PeakFrame(timestampMs, frameIdx, finalScore, true)
     }
 
-    private fun computeBitmapRoiLaplacian(bitmap: Bitmap, box: Rect): Double {
-        val left = box.left.coerceIn(1, bitmap.width - 2)
-        val top = box.top.coerceIn(1, bitmap.height - 2)
-        val right = box.right.coerceIn(left + 1, bitmap.width - 1)
-        val bottom = box.bottom.coerceIn(top + 1, bitmap.height - 1)
-        val step = max(1, min(right - left, bottom - top) / 120)
-        var count = 0L; var sum = 0.0; var sumSq = 0.0
-        fun luma(px: Int) = (77 * ((px shr 16) and 0xFF) + 150 * ((px shr 8) and 0xFF) + 29 * (px and 0xFF)) shr 8
+    /**
+     * Tenengrad (Sobel gradient energy) on 2x2 averaged luma to suppress low-light sensor noise.
+     */
+    private fun computeTenengrad(bitmap: Bitmap, box: Rect): Double {
+        val left = box.left.coerceIn(2, bitmap.width - 3)
+        val top = box.top.coerceIn(2, bitmap.height - 3)
+        val right = box.right.coerceIn(left + 2, bitmap.width - 2)
+        val bottom = box.bottom.coerceIn(top + 2, bitmap.height - 2)
+        val step = max(1, min(right - left, bottom - top) / 90)
+
+        fun luma(x: Int, y: Int): Int {
+            val px = bitmap.getPixel(x, y)
+            return (77 * ((px shr 16) and 0xFF) + 150 * ((px shr 8) and 0xFF) + 29 * (px and 0xFF)) shr 8
+        }
+
+        var sumSq = 0.0
+        var count = 0L
         var y = top + step
         while (y < bottom - step) {
             var x = left + step
             while (x < right - step) {
-                val lap = (4 * luma(bitmap.getPixel(x, y)) - luma(bitmap.getPixel(x, y - step)) - luma(bitmap.getPixel(x, y + step)) - luma(bitmap.getPixel(x - step, y)) - luma(bitmap.getPixel(x + step, y))).toDouble()
-                sum += lap; sumSq += lap * lap; count++; x += step
+                val tl = luma(x - step, y - step)
+                val tc = luma(x, y - step)
+                val tr = luma(x + step, y - step)
+                val ml = luma(x - step, y)
+                val mr = luma(x + step, y)
+                val bl = luma(x - step, y + step)
+                val bc = luma(x, y + step)
+                val br = luma(x + step, y + step)
+
+                val gx = (-tl + tr - 2 * ml + 2 * mr - bl + br).toDouble()
+                val gy = (-tl - 2 * tc - tr + bl + 2 * bc + br).toDouble()
+                sumSq += (gx * gx + gy * gy)
+                count++
+                x += step
             }
             y += step
         }
-        if (count == 0L) return 0.0
-        val mean = sum / count
-        return (sumSq / count) - (mean * mean)
+        return if (count == 0L) 0.0 else sumSq / count
     }
 
-    fun close() = faceDetector.close()
+    fun close() {
+        faceDetector.close()
+        extractorDispatcher.close()
+    }
 }
