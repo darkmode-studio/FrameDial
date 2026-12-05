@@ -16,20 +16,28 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCut
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -64,6 +72,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToLong
+
+data class PinnedFrame(val timestampMs: Long, val frameIndex: Int)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -100,17 +110,29 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
     }
 
     var videoUri by remember { mutableStateOf(initialUri) }
-    var meta by remember { mutableStateOf(VideoMeta(0L, 30f, 720, 1280)) }
+    var meta by remember { mutableStateOf(VideoMeta(0L, 30f, 720, 1280, null)) }
     var videoAspect by remember { mutableFloatStateOf(9f / 16f) }
     var currentMs by remember { mutableLongStateOf(0L) }
 
     var peaks by remember { mutableStateOf<List<PeakFrame>>(emptyList()) }
+    var pinnedQueue by remember { mutableStateOf<List<PinnedFrame>>(emptyList()) }
+
     var isScanning by remember { mutableStateOf(false) }
     var isRefiningLocal by remember { mutableStateOf(false) }
     var isExporting by remember { mutableStateOf(false) }
     var scanProgress by remember { mutableFloatStateOf(0f) }
     var scanMode by remember { mutableStateOf(ScanMode.PORTRAIT_HERO) }
-    var crispEnhanceEnabled by remember { mutableStateOf(true) }
+
+    // Trim Range state
+    var trimMode by remember { mutableStateOf(false) }
+    var trimStartMs by remember { mutableLongStateOf(0L) }
+    var trimEndMs by remember { mutableLongStateOf(0L) }
+
+    // Pre-export Tone & Crisp controls
+    var showTonePanel by remember { mutableStateOf(false) }
+    var brightness by remember { mutableFloatStateOf(0f) }     // -0.25..+0.25
+    var contrast by remember { mutableFloatStateOf(1f) }       // 0.75..1.45
+    var crispStrength by remember { mutableFloatStateOf(0.5f) } // 0..1f
 
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panX by remember { mutableFloatStateOf(0f) }
@@ -121,6 +143,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
     ) { uri ->
         if (uri != null) {
             videoUri = uri
+            pinnedQueue = emptyList()
             zoomScale = 1f; panX = 0f; panY = 0f
         }
     }
@@ -146,6 +169,8 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
         try {
             val loadedMeta = withContext(Dispatchers.IO) { scanner.readMetadata(uri) }
             meta = loadedMeta
+            trimStartMs = 0L
+            trimEndMs = loadedMeta.durationMs
             currentMs = 0L
 
             exoPlayer.setMediaItem(MediaItem.fromUri(uri))
@@ -191,39 +216,40 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
             .fillMaxSize()
             .background(NeuColors.Background)
             .systemBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
+        // Header: Logo + Mode + Trim + Tone + Video Picker
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(
                     modifier = Modifier
-                        .size(38.dp)
-                        .neumorphic(cornerRadius = 12.dp, elevation = 4.dp),
+                        .size(36.dp)
+                        .neumorphic(cornerRadius = 11.dp, elevation = 4.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Image(
                         painter = painterResource(id = R.drawable.ic_launcher_foreground),
                         contentDescription = "FrameDial Logo",
-                        modifier = Modifier.size(34.dp)
+                        modifier = Modifier.size(32.dp)
                     )
                 }
-                Text("FrameDial", color = NeuColors.TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                Text("FrameDial", color = NeuColors.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
-                        .neumorphic(cornerRadius = 14.dp, elevation = 4.dp)
-                        .clip(RoundedCornerShape(14.dp))
+                        .neumorphic(cornerRadius = 12.dp, elevation = 4.dp)
+                        .clip(RoundedCornerShape(12.dp))
                         .clickable {
                             scanMode = if (scanMode == ScanMode.PORTRAIT_HERO) ScanMode.PURE_SHARPNESS else ScanMode.PORTRAIT_HERO
                         }
-                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
                 ) {
                     Text(
                         text = if (scanMode == ScanMode.PORTRAIT_HERO) "Portrait" else "Sharp",
@@ -235,21 +261,54 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
 
                 Box(
                     modifier = Modifier
-                        .size(38.dp)
-                        .neumorphic(cornerRadius = 12.dp, elevation = 4.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .size(36.dp)
+                        .neumorphic(cornerRadius = 11.dp, elevation = 4.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .clickable { trimMode = !trimMode },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Rounded.ContentCut,
+                        contentDescription = "Trim Range",
+                        tint = if (trimMode) NeuColors.AccentBlue else NeuColors.TextPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .neumorphic(cornerRadius = 11.dp, elevation = 4.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .clickable { showTonePanel = !showTonePanel },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Rounded.Tune,
+                        contentDescription = "Tone & Crisp",
+                        tint = if (showTonePanel) NeuColors.AccentBlue else NeuColors.TextPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .neumorphic(cornerRadius = 11.dp, elevation = 4.dp)
+                        .clip(RoundedCornerShape(11.dp))
                         .clickable {
                             picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
                         },
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Rounded.VideoLibrary, contentDescription = "Pick Video", tint = NeuColors.TextPrimary, modifier = Modifier.size(20.dp))
+                    Icon(Icons.Rounded.VideoLibrary, contentDescription = "Pick Video", tint = NeuColors.TextPrimary, modifier = Modifier.size(18.dp))
                 }
             }
         }
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
 
+        // Preview Canvas
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -281,7 +340,8 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                             scaleX = zoomScale,
                             scaleY = zoomScale,
                             translationX = panX,
-                            translationY = panY
+                            translationY = panY,
+                            alpha = (1f + brightness * 0.4f).coerceIn(0.75f, 1f)
                         )
                 )
             } else {
@@ -308,8 +368,48 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
             }
         }
 
-        Spacer(Modifier.height(12.dp))
+        // Collapsible Tone & Crisp Panel
+        AnimatedVisibility(visible = showTonePanel) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp)
+                    .neumorphic(cornerRadius = 16.dp, elevation = 4.dp)
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Bright", color = NeuColors.TextMuted, fontSize = 11.sp, modifier = Modifier.width(52.dp))
+                    Slider(
+                        value = brightness,
+                        onValueChange = { brightness = it },
+                        valueRange = -0.25f..0.25f,
+                        modifier = Modifier.weight(1f).height(28.dp)
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Contrast", color = NeuColors.TextMuted, fontSize = 11.sp, modifier = Modifier.width(52.dp))
+                    Slider(
+                        value = contrast,
+                        onValueChange = { contrast = it },
+                        valueRange = 0.75f..1.45f,
+                        modifier = Modifier.weight(1f).height(28.dp)
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Crisp", color = NeuColors.AccentBlue, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(52.dp))
+                    Slider(
+                        value = crispStrength,
+                        onValueChange = { crispStrength = it },
+                        valueRange = 0f..1f,
+                        modifier = Modifier.weight(1f).height(28.dp)
+                    )
+                }
+            }
+        }
 
+        Spacer(Modifier.height(8.dp))
+
+        // Timecode + Peak Jump + Pinpoint Stillness + Pin Frame
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -317,8 +417,8 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
         ) {
             Box(
                 modifier = Modifier
-                    .size(40.dp)
-                    .neumorphic(cornerRadius = 20.dp, elevation = 4.dp)
+                    .size(38.dp)
+                    .neumorphic(cornerRadius = 19.dp, elevation = 4.dp)
                     .clip(CircleShape)
                     .clickable(enabled = peaks.isNotEmpty()) {
                         val prev = peaks.lastOrNull { it.timestampMs < currentMs - 150L } ?: peaks.last()
@@ -348,8 +448,23 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
-                        .neumorphic(cornerRadius = 20.dp, elevation = 4.dp)
+                        .size(38.dp)
+                        .neumorphic(cornerRadius = 19.dp, elevation = 4.dp)
+                        .clip(CircleShape)
+                        .clickable(enabled = videoUri != null) {
+                            if (pinnedQueue.none { it.frameIndex == currentFrame }) {
+                                pinnedQueue = pinnedQueue + PinnedFrame(currentMs, currentFrame)
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Rounded.BookmarkAdd, contentDescription = "Pin Frame", tint = NeuColors.AccentAmber, modifier = Modifier.size(18.dp))
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .neumorphic(cornerRadius = 19.dp, elevation = 4.dp)
                         .clip(CircleShape)
                         .clickable(enabled = videoUri != null && !isRefiningLocal) {
                             val uri = videoUri ?: return@clickable
@@ -359,19 +474,19 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                                 isRefiningLocal = false
                                 if (best != null) {
                                     seekLive(best.timestampMs, exact = true)
-                                    Toast.makeText(context, "Locked sharpest frame F${best.frameIndex}", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "Stillness peak: F${best.frameIndex}", Toast.LENGTH_SHORT).show()
                                 }
                             }
                         },
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Rounded.AutoFixHigh, contentDescription = "Pinpoint ±1s", tint = NeuColors.AccentBlue, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.AutoFixHigh, contentDescription = "Stillness Pinpoint", tint = NeuColors.AccentBlue, modifier = Modifier.size(18.dp))
                 }
 
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
-                        .neumorphic(cornerRadius = 20.dp, elevation = 4.dp)
+                        .size(38.dp)
+                        .neumorphic(cornerRadius = 19.dp, elevation = 4.dp)
                         .clip(CircleShape)
                         .clickable(enabled = peaks.isNotEmpty()) {
                             val next = peaks.firstOrNull { it.timestampMs > currentMs + 150L } ?: peaks.first()
@@ -384,19 +499,119 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
             }
         }
 
-        Slider(
-            value = currentMs.toFloat(),
-            onValueChange = { seekLive(it.roundToLong(), exact = false) },
-            onValueChangeFinished = { seekLive(currentMs, exact = true) },
-            valueRange = 0f..meta.durationMs.coerceAtLeast(1L).toFloat(),
-            colors = SliderDefaults.colors(
-                thumbColor = NeuColors.Surface,
-                activeTrackColor = NeuColors.AccentBlue,
-                inactiveTrackColor = NeuColors.TrackInset
-            ),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp)
-        )
+        // Standard Slider or Trim Range Slider
+        if (trimMode && meta.durationMs > 0L) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                RangeSlider(
+                    value = trimStartMs.toFloat()..trimEndMs.coerceAtLeast(trimStartMs).toFloat(),
+                    onValueChange = { r ->
+                        trimStartMs = r.start.roundToLong()
+                        trimEndMs = r.endInclusive.roundToLong()
+                    },
+                    valueRange = 0f..meta.durationMs.toFloat(),
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.width(8.dp))
+                Box(
+                    modifier = Modifier
+                        .neumorphic(cornerRadius = 12.dp, elevation = 4.dp, surfaceColor = NeuColors.AccentBlue)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(enabled = videoUri != null && !isScanning) {
+                            val uri = videoUri ?: return@clickable
+                            scope.launch {
+                                isScanning = true
+                                scanProgress = 0f
+                                val found = scanner.scanQuickPeaks(uri, meta, scanMode, trimStartMs, trimEndMs, maxSamples = 60) { p ->
+                                    scanProgress = p
+                                }
+                                peaks = found
+                                isScanning = false
+                                found.maxByOrNull { it.sharpnessScore }?.let { seekLive(it.timestampMs, exact = true) }
+                            }
+                        }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text("Scan", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        } else {
+            Slider(
+                value = currentMs.toFloat(),
+                onValueChange = { seekLive(it.roundToLong(), exact = false) },
+                onValueChangeFinished = { seekLive(currentMs, exact = true) },
+                valueRange = 0f..meta.durationMs.coerceAtLeast(1L).toFloat(),
+                colors = SliderDefaults.colors(
+                    thumbColor = NeuColors.Surface,
+                    activeTrackColor = NeuColors.AccentBlue,
+                    inactiveTrackColor = NeuColors.TrackInset
+                ),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp)
+            )
+        }
 
+        // Pinned Queue Strip
+        AnimatedVisibility(visible = pinnedQueue.isNotEmpty()) {
+            LazyRow(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                items(pinnedQueue, key = { it.frameIndex }) { item ->
+                    Row(
+                        modifier = Modifier
+                            .neumorphic(cornerRadius = 12.dp, elevation = 3.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { seekLive(item.timestampMs, exact = true) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text("F${item.frameIndex}", color = NeuColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace)
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = "Remove",
+                            tint = NeuColors.TextMuted,
+                            modifier = Modifier.size(14.dp).clickable {
+                                pinnedQueue = pinnedQueue.filterNot { it.frameIndex == item.frameIndex }
+                            }
+                        )
+                    }
+                }
+                item {
+                    Box(
+                        modifier = Modifier
+                            .neumorphic(cornerRadius = 12.dp, elevation = 3.dp, surfaceColor = NeuColors.AccentAmber)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(enabled = !isExporting) {
+                                val uri = videoUri ?: return@clickable
+                                val batch = pinnedQueue.toList()
+                                scope.launch {
+                                    isExporting = true
+                                    var savedCount = 0
+                                    for (pf in batch) {
+                                        val bmp = withContext(Dispatchers.Default) {
+                                            scanner.extractProcessedFrame(uri, pf.timestampMs, brightness, contrast, crispStrength)
+                                        }
+                                        val saved = bmp?.let { savePngToGallery(context, it, pf.frameIndex, meta.dateTakenMs) }
+                                        bmp?.recycle()
+                                        if (saved != null) savedCount++
+                                    }
+                                    isExporting = false
+                                    Toast.makeText(context, "Exported $savedCount/${batch.size} PNGs", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Icon(Icons.Rounded.Download, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                            Text("All (${pinnedQueue.size})", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Dual Rotary Dials: SECONDS + FRAMES
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceEvenly,
@@ -407,6 +622,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                 valueText = String.format("%02d:%02d", mins, secs),
                 degreesPerStep = 24f,
                 accentColor = NeuColors.AccentBlue,
+                dialSize = 136.dp,
                 onStepDelta = { secDelta ->
                     seekLive(currentMs + secDelta * 1000L, exact = false)
                 },
@@ -418,6 +634,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                 valueText = "F$currentFrame",
                 degreesPerStep = 12f,
                 accentColor = NeuColors.AccentAmber,
+                dialSize = 136.dp,
                 onStepDelta = { frameDelta ->
                     val deltaMs = (frameDelta * frameDurationMs).roundToLong()
                     seekLive(currentMs + deltaMs, exact = true)
@@ -425,8 +642,9 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
             )
         }
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
 
+        // Action Row: Capture PNG + UpscaleStudio Handoff + Share
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -434,53 +652,23 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
         ) {
             Box(
                 modifier = Modifier
-                    .height(50.dp)
-                    .neumorphic(
-                        cornerRadius = 16.dp,
-                        elevation = 5.dp,
-                        surfaceColor = if (crispEnhanceEnabled) NeuColors.Surface else NeuColors.Background
-                    )
-                    .clip(RoundedCornerShape(16.dp))
-                    .clickable { crispEnhanceEnabled = !crispEnhanceEnabled }
-                    .padding(horizontal = 12.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Icon(
-                        Icons.Rounded.AutoAwesome,
-                        contentDescription = "Crisp Enhance",
-                        tint = if (crispEnhanceEnabled) NeuColors.AccentBlue else NeuColors.TextMuted,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = if (crispEnhanceEnabled) "Crisp ON" else "Raw",
-                        color = if (crispEnhanceEnabled) NeuColors.AccentBlue else NeuColors.TextMuted,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
-
-            Box(
-                modifier = Modifier
                     .weight(1f)
-                    .height(50.dp)
-                    .neumorphic(cornerRadius = 16.dp, elevation = 5.dp, surfaceColor = NeuColors.AccentBlue)
-                    .clip(RoundedCornerShape(16.dp))
+                    .height(48.dp)
+                    .neumorphic(cornerRadius = 15.dp, elevation = 5.dp, surfaceColor = NeuColors.AccentBlue)
+                    .clip(RoundedCornerShape(15.dp))
                     .clickable(enabled = videoUri != null && !isExporting) {
                         val uri = videoUri ?: return@clickable
                         scope.launch {
                             isExporting = true
                             val bmp = withContext(Dispatchers.Default) {
-                                if (crispEnhanceEnabled) scanner.extractCrispEnhancedFrame(uri, currentMs)
-                                else scanner.extractFullResFrame(uri, currentMs)
+                                scanner.extractProcessedFrame(uri, currentMs, brightness, contrast, crispStrength)
                             }
-                            val saved = bmp?.let { savePngToGallery(context, it, currentFrame, crispEnhanceEnabled) }
+                            val saved = bmp?.let { savePngToGallery(context, it, currentFrame, meta.dateTakenMs) }
                             bmp?.recycle()
                             isExporting = false
                             Toast.makeText(
                                 context,
-                                if (saved != null) "Saved ${if (crispEnhanceEnabled) "Crisp " else ""}F$currentFrame PNG" else "Capture failed",
+                                if (saved != null) "Saved F$currentFrame PNG" else "Capture failed",
                                 Toast.LENGTH_SHORT
                             ).show()
                         }
@@ -491,26 +679,71 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                     if (isExporting) {
                         CircularProgressIndicator(color = Color.White, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                     } else {
-                        Icon(Icons.Rounded.CameraAlt, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
+                        Icon(Icons.Rounded.CameraAlt, contentDescription = null, tint = Color.White, modifier = Modifier.size(19.dp))
                     }
                     Text("Capture PNG", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                 }
             }
 
+            // 1-Tap Send to UpscaleStudio
             Box(
                 modifier = Modifier
-                    .size(50.dp)
-                    .neumorphic(cornerRadius = 16.dp, elevation = 5.dp)
-                    .clip(RoundedCornerShape(16.dp))
+                    .height(48.dp)
+                    .neumorphic(cornerRadius = 15.dp, elevation = 5.dp)
+                    .clip(RoundedCornerShape(15.dp))
                     .clickable(enabled = videoUri != null && !isExporting) {
                         val uri = videoUri ?: return@clickable
                         scope.launch {
                             isExporting = true
                             val bmp = withContext(Dispatchers.Default) {
-                                if (crispEnhanceEnabled) scanner.extractCrispEnhancedFrame(uri, currentMs)
-                                else scanner.extractFullResFrame(uri, currentMs)
+                                scanner.extractProcessedFrame(uri, currentMs, brightness, contrast, crispStrength)
                             }
-                            val saved = bmp?.let { savePngToGallery(context, it, currentFrame, crispEnhanceEnabled) }
+                            val saved = bmp?.let { savePngToGallery(context, it, currentFrame, meta.dateTakenMs) }
+                            bmp?.recycle()
+                            isExporting = false
+                            if (saved != null) {
+                                val upscaleIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "image/png"
+                                    putExtra(Intent.EXTRA_STREAM, saved)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    setPackage("com.sandeep.upscalestudio")
+                                }
+                                runCatching { context.startActivity(upscaleIntent) }.onFailure {
+                                    val chooser = Intent.createChooser(
+                                        Intent(Intent.ACTION_SEND).apply {
+                                            type = "image/png"
+                                            putExtra(Intent.EXTRA_STREAM, saved)
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        },
+                                        "Upscale / Edit Still"
+                                    )
+                                    context.startActivity(chooser)
+                                }
+                            }
+                        }
+                    }
+                    .padding(horizontal = 12.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Icon(Icons.Rounded.AutoAwesome, contentDescription = "UpscaleStudio", tint = NeuColors.AccentBlue, modifier = Modifier.size(18.dp))
+                    Text("Upscale", color = NeuColors.AccentBlue, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .neumorphic(cornerRadius = 15.dp, elevation = 5.dp)
+                    .clip(RoundedCornerShape(15.dp))
+                    .clickable(enabled = videoUri != null && !isExporting) {
+                        val uri = videoUri ?: return@clickable
+                        scope.launch {
+                            isExporting = true
+                            val bmp = withContext(Dispatchers.Default) {
+                                scanner.extractProcessedFrame(uri, currentMs, brightness, contrast, crispStrength)
+                            }
+                            val saved = bmp?.let { savePngToGallery(context, it, currentFrame, meta.dateTakenMs) }
                             bmp?.recycle()
                             isExporting = false
                             if (saved != null) {
@@ -519,13 +752,13 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                                     putExtra(Intent.EXTRA_STREAM, saved)
                                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
-                                context.startActivity(Intent.createChooser(share, "Send to Studio"))
+                                context.startActivity(Intent.createChooser(share, "Share Frame"))
                             }
                         }
                     },
                 contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Rounded.Share, contentDescription = "Share", tint = NeuColors.TextPrimary, modifier = Modifier.size(20.dp))
+                Icon(Icons.Rounded.Share, contentDescription = "Share", tint = NeuColors.TextPrimary, modifier = Modifier.size(19.dp))
             }
         }
     }
@@ -535,12 +768,14 @@ private suspend fun savePngToGallery(
     context: android.content.Context,
     bitmap: Bitmap,
     frameIndex: Int,
-    isCrisp: Boolean
+    dateTakenMs: Long?
 ): Uri? = withContext(Dispatchers.IO) {
-    val prefix = if (isCrisp) "FrameDial_Crisp_F" else "FrameDial_F"
     val values = ContentValues().apply {
-        put(MediaStore.Images.Media.DISPLAY_NAME, "${prefix}${frameIndex}_${System.currentTimeMillis()}.png")
+        put(MediaStore.Images.Media.DISPLAY_NAME, "FrameDial_F${frameIndex}_${System.currentTimeMillis()}.png")
         put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+        if (dateTakenMs != null) {
+            put(MediaStore.Images.Media.DATE_TAKEN, dateTakenMs)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/FrameDial")
         }
