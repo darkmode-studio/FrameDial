@@ -75,21 +75,18 @@ class FrameSharpnessScanner(private val context: Context) {
             .chunked(candidateWindow)
             .flatMap { chunk -> chunk.sortedByDescending { it.globalSharpness }.take(2) }
 
-        val extractor = FrameExtractor(context, FrameExtractor.Configuration.Builder().build())
-        extractor.setMediaItem(MediaItem.fromUri(uri), emptyList())
-
         val scoredCandidates = mutableListOf<FrameScore>()
-        try {
+        FrameExtractor.Builder(context, MediaItem.fromUri(uri)).build().use { extractor ->
             candidates.forEachIndexed { idx, base ->
                 coroutineContext.ensureActive()
-                val frame = withContext(Dispatchers.IO) { extractor.getFrame(base.timestampUs).get() }
+                val frame = withContext(Dispatchers.IO) {
+                    extractor.getFrame(base.timestampUs / 1000L).get()
+                }
                 val bitmap = frame.bitmap
                 scoredCandidates.add(scoreWithFaceRoi(base, bitmap, mode))
                 bitmap.recycle()
                 onProgress(0.70f + 0.30f * ((idx + 1).toFloat() / candidates.size))
             }
-        } finally {
-            extractor.release()
         }
 
         val maxGlobal = pass1.frames.maxOf { it.globalSharpness }.coerceAtLeast(1.0)

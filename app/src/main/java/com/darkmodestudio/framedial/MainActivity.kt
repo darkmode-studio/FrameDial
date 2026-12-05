@@ -107,10 +107,8 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
     LaunchedEffect(videoUri, scanMode) {
         val uri = videoUri ?: return@LaunchedEffect
         frameCache.evictAll()
-        extractor?.release()
-        extractor = FrameExtractor(context, FrameExtractor.Configuration.Builder().build()).apply {
-            setMediaItem(MediaItem.fromUri(uri), emptyList())
-        }
+        extractor?.close()
+        extractor = FrameExtractor.Builder(context, MediaItem.fromUri(uri)).build()
 
         isScanning = true
         scanProgress = 0f
@@ -130,9 +128,9 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
             previewBitmap = cached
             return@LaunchedEffect
         }
-        val tsUs = ((currentFrame / fps) * 1_000_000L).toLong()
+        val tsMs = ((currentFrame / fps) * 1000L).toLong()
         val bmp = withContext(Dispatchers.IO) {
-            runCatching { ext.getFrame(tsUs).get().bitmap }.getOrNull()
+            runCatching { ext.getFrame(tsMs).get().bitmap }.getOrNull()
         }
         if (bmp != null) {
             frameCache.put(currentFrame, bmp)
@@ -142,7 +140,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
 
     DisposableEffect(Unit) {
         onDispose {
-            extractor?.release()
+            extractor?.close()
             scanner.close()
         }
     }
