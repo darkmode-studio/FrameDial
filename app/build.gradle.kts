@@ -12,11 +12,28 @@ android {
         applicationId = "com.darkmodestudio.framedial"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "2.1.0"
+        versionCode = 5
+        versionName = "2.1.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    signingConfigs {
+        create("release") {
+            val ksFile = file("release.jks")
+            val ksPass = System.getenv("KEYSTORE_PASSWORD")
+            val kAlias = System.getenv("KEY_ALIAS")
+            val kPass = System.getenv("KEY_PASSWORD")
+            if (ksFile.exists() && !ksPass.isNullOrEmpty() && !kAlias.isNullOrEmpty() && !kPass.isNullOrEmpty()) {
+                storeFile = ksFile
+                storePassword = ksPass
+                keyAlias = kAlias
+                keyPassword = kPass
+            } else {
+                initWith(getByName("debug"))
+            }
         }
     }
 
@@ -28,7 +45,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 
