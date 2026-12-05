@@ -58,6 +58,7 @@ import com.darkmodestudio.framedial.engine.VideoMeta
 import com.darkmodestudio.framedial.ui.components.NeumorphicDial
 import com.darkmodestudio.framedial.ui.theme.NeuColors
 import com.darkmodestudio.framedial.ui.theme.neumorphic
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -138,28 +139,34 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
         }
     }
 
-    // Instant preview load + non-blocking fast adaptive peak scan
     LaunchedEffect(videoUri, scanMode) {
         val uri = videoUri ?: return@LaunchedEffect
-        val loadedMeta = withContext(Dispatchers.IO) { scanner.readMetadata(uri) }
-        meta = loadedMeta
-        currentMs = 0L
+        try {
+            val loadedMeta = withContext(Dispatchers.IO) { scanner.readMetadata(uri) }
+            meta = loadedMeta
+            currentMs = 0L
 
-        exoPlayer.setMediaItem(MediaItem.fromUri(uri))
-        exoPlayer.prepare()
-        exoPlayer.seekTo(0L)
+            exoPlayer.setMediaItem(MediaItem.fromUri(uri))
+            exoPlayer.prepare()
+            exoPlayer.seekTo(0L)
 
-        isScanning = true
-        scanProgress = 0f
-        val found = scanner.scanQuickPeaks(uri, loadedMeta, scanMode) { p -> scanProgress = p }
-        peaks = found
-        isScanning = false
+            isScanning = true
+            scanProgress = 0f
+            val found = scanner.scanQuickPeaks(uri, loadedMeta, scanMode) { p -> scanProgress = p }
+            peaks = found
+            isScanning = false
 
-        val best = found.maxByOrNull { it.sharpnessScore }
-        if (best != null) {
-            currentMs = best.timestampMs
-            exoPlayer.setSeekParameters(SeekParameters.EXACT)
-            exoPlayer.seekTo(best.timestampMs)
+            val best = found.maxByOrNull { it.sharpnessScore }
+            if (best != null) {
+                currentMs = best.timestampMs
+                exoPlayer.setSeekParameters(SeekParameters.EXACT)
+                exoPlayer.seekTo(best.timestampMs)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            isScanning = false
+            Toast.makeText(context, "Load error: ${t.localizedMessage ?: "Unknown"}", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -185,7 +192,6 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
             .padding(horizontal = 16.dp, vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Header with Logo + Mode Toggle + Video Picker
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -242,7 +248,6 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
 
         Spacer(Modifier.height(12.dp))
 
-        // Neumorphic Video Preview Card (live GPU TextureView)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -268,7 +273,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                         TextureView(ctx).also { tv -> exoPlayer.setVideoTextureView(tv) }
                     },
                     modifier = Modifier
-                        .aspectRatio(videoAspect)
+                        .aspectRatio(videoAspect.coerceIn(0.3f, 3f))
                         .fillMaxSize()
                         .graphicsLayer(
                             scaleX = zoomScale,
@@ -303,7 +308,6 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
 
         Spacer(Modifier.height(12.dp))
 
-        // Timecode + Peak Jump + Local +/-1s Refine Row
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -332,7 +336,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                     fontFamily = FontFamily.Monospace
                 )
                 Text(
-                    text = if (peaks.isNotEmpty()) "${peaks.size} Shake-Free Peaks" else "Tap Select Video",
+                    text = if (peaks.isNotEmpty()) "${peaks.size} Shake-Free Peaks" else "Ready",
                     color = NeuColors.AccentBlue,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium
@@ -378,7 +382,6 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
             }
         }
 
-        // Neumorphic Timeline Slider
         Slider(
             value = currentMs.toFloat(),
             onValueChange = { seekLive(it.roundToLong(), exact = false) },
@@ -392,7 +395,6 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
             modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp)
         )
 
-        // Dual Rotary Dials: Left = Seconds (Coarse), Right = Frames (Fine 33ms)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceEvenly,
@@ -401,7 +403,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
             NeumorphicDial(
                 title = "SECONDS",
                 valueText = String.format("%02d:%02d", mins, secs),
-                degreesPerStep = 24f, // 15s per full turn, 1s per haptic tick
+                degreesPerStep = 24f,
                 accentColor = NeuColors.AccentBlue,
                 onStepDelta = { secDelta ->
                     seekLive(currentMs + secDelta * 1000L, exact = false)
@@ -412,7 +414,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
             NeumorphicDial(
                 title = "FRAMES",
                 valueText = "F$currentFrame",
-                degreesPerStep = 12f, // 30 frames per full turn, 1 frame per haptic tick
+                degreesPerStep = 12f,
                 accentColor = NeuColors.AccentAmber,
                 onStepDelta = { frameDelta ->
                     val deltaMs = (frameDelta * frameDurationMs).roundToLong()
@@ -423,7 +425,6 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
 
         Spacer(Modifier.height(12.dp))
 
-        // Neumorphic Action Buttons (Capture PNG + Share)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
