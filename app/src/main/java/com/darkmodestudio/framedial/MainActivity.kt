@@ -1,7 +1,10 @@
 package com.darkmodestudio.framedial
 
+import android.Manifest
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
@@ -20,6 +23,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
@@ -45,15 +49,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
@@ -69,8 +78,11 @@ import com.darkmodestudio.framedial.ui.theme.NeuColors
 import com.darkmodestudio.framedial.ui.theme.neumorphic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import kotlin.math.roundToLong
 
 data class PinnedFrame(val timestampMs: Long, val frameIndex: Int)
@@ -122,6 +134,8 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
     var isExporting by remember { mutableStateOf(false) }
     var scanProgress by remember { mutableFloatStateOf(0f) }
     var scanMode by remember { mutableStateOf(ScanMode.PORTRAIT_HERO) }
+    var activeScanJob by remember { mutableStateOf<Job?>(null) }
+    var scanGeneration by remember { mutableIntStateOf(0) }
 
     // Trim Range state
     var trimMode by remember { mutableStateOf(false) }
@@ -133,10 +147,88 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
     var brightness by remember { mutableFloatStateOf(0f) }     // -0.25..+0.25
     var contrast by remember { mutableFloatStateOf(1f) }       // 0.75..1.45
     var crispStrength by remember { mutableFloatStateOf(0.5f) } // 0..1f
+    var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panX by remember { mutableFloatStateOf(0f) }
     var panY by remember { mutableFloatStateOf(0f) }
+    var previewBoxSize by remember { mutableStateOf(IntSize.Zero) }
+
+    var pendingExportAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val writePermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val action = pendingExportAction
+        pendingExportAction = null
+        if (granted && action != null) {
+            action()
+        } else if (!granted) {
+            Toast.makeText(context, "Storage permission required to save PNGs", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun runWithStoragePermission(action: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        ) {
+            action()
+        } else {
+            pendingExportAction = action
+            writePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+    }
+
+    fun seekLive(newMs: Long, exact: Boolean) {
+        val clamped = newMs.coerceIn(0L, meta.durationMs.coerceAtLeast(0L))
+        currentMs = clamped
+        exoPlayer.setSeekParameters(if (exact) SeekParameters.EXACT else SeekParameters.CLOSEST_SYNC)
+        exoPlayer.seekTo(clamped)
+    }
+
+    fun launchScan(
+        uri: Uri,
+        targetMeta: VideoMeta,
+        targetMode: ScanMode,
+        startMs: Long = 0L,
+        endMs: Long = targetMeta.durationMs,
+        maxSamples: Int = 40
+    ) {
+        activeScanJob?.cancel()
+        val gen = ++scanGeneration
+        activeScanJob = scope.launch {
+            isScanning = true
+            scanProgress = 0f
+            try {
+                val found = scanner.scanQuickPeaks(
+                    uri = uri,
+                    meta = targetMeta,
+                    mode = targetMode,
+                    rangeStartMs = startMs,
+                    rangeEndMs = endMs,
+                    maxSamples = maxSamples
+                ) { p ->
+                    if (scanGeneration == gen) scanProgress = p
+                }
+                if (scanGeneration == gen) {
+                    peaks = found
+                    val best = found.maxByOrNull { it.sharpnessScore }
+                    if (best != null) {
+                        seekLive(best.timestampMs, exact = true)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (scanGeneration == gen) {
+                    Toast.makeText(context, "Scan error: ${t.localizedMessage ?: "Unknown"}", Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                if (scanGeneration == gen) {
+                    isScanning = false
+                }
+            }
+        }
+    }
 
     val picker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -144,6 +236,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
         if (uri != null) {
             videoUri = uri
             pinnedQueue = emptyList()
+            previewBitmap = null
             zoomScale = 1f; panX = 0f; panY = 0f
         }
     }
@@ -155,17 +248,40 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                     videoAspect = videoSize.width.toFloat() / videoSize.height.toFloat()
                 }
             }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) {
+                    val exoDur = exoPlayer.duration
+                    val exoFps = exoPlayer.videoFormat?.frameRate
+                    val uri = videoUri
+                    if (exoDur > 0L && meta.durationMs <= 0L && uri != null) {
+                        val updatedMeta = meta.copy(
+                            durationMs = exoDur,
+                            fps = if (exoFps != null && exoFps in 1f..240f) exoFps else meta.fps
+                        )
+                        meta = updatedMeta
+                        trimEndMs = exoDur
+                        if (peaks.isEmpty() && !isScanning) {
+                            launchScan(uri, updatedMeta, scanMode)
+                        }
+                    }
+                }
+            }
         }
         exoPlayer.addListener(listener)
         onDispose {
+            activeScanJob?.cancel()
             exoPlayer.removeListener(listener)
             exoPlayer.release()
             scanner.close()
         }
     }
 
-    LaunchedEffect(videoUri, scanMode) {
+    LaunchedEffect(videoUri) {
         val uri = videoUri ?: return@LaunchedEffect
+        activeScanJob?.cancel()
+        peaks = emptyList()
+        previewBitmap = null
         try {
             val loadedMeta = withContext(Dispatchers.IO) { scanner.readMetadata(uri) }
             meta = loadedMeta
@@ -177,17 +293,8 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
             exoPlayer.prepare()
             exoPlayer.seekTo(0L)
 
-            isScanning = true
-            scanProgress = 0f
-            val found = scanner.scanQuickPeaks(uri, loadedMeta, scanMode) { p -> scanProgress = p }
-            peaks = found
-            isScanning = false
-
-            val best = found.maxByOrNull { it.sharpnessScore }
-            if (best != null) {
-                currentMs = best.timestampMs
-                exoPlayer.setSeekParameters(SeekParameters.EXACT)
-                exoPlayer.seekTo(best.timestampMs)
+            if (loadedMeta.durationMs > 0L) {
+                launchScan(uri, loadedMeta, scanMode)
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -197,11 +304,25 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
         }
     }
 
-    fun seekLive(newMs: Long, exact: Boolean) {
-        val clamped = newMs.coerceIn(0L, meta.durationMs.coerceAtLeast(0L))
-        currentMs = clamped
-        exoPlayer.setSeekParameters(if (exact) SeekParameters.EXACT else SeekParameters.CLOSEST_SYNC)
-        exoPlayer.seekTo(clamped)
+    // Clear preview overlay immediately when scrubbing to another timestamp
+    LaunchedEffect(videoUri, currentMs) {
+        previewBitmap = null
+    }
+
+    val hasActiveToneOrCrisp = abs(brightness) > 0.01f || abs(contrast - 1f) > 0.01f || crispStrength > 0.05f
+    LaunchedEffect(videoUri, currentMs, brightness, contrast, crispStrength, showTonePanel) {
+        val uri = videoUri
+        if (uri == null || !hasActiveToneOrCrisp) {
+            previewBitmap = null
+            return@LaunchedEffect
+        }
+        delay(90L)
+        val processed = runCatching {
+            scanner.extractPreviewProcessedFrame(uri, currentMs, brightness, contrast, crispStrength)
+        }.getOrNull()
+        if (processed != null) {
+            previewBitmap = processed
+        }
     }
 
     val frameDurationMs = (1000f / meta.fps.coerceAtLeast(1f))
@@ -247,7 +368,14 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                         .neumorphic(cornerRadius = 12.dp, elevation = 4.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .clickable {
-                            scanMode = if (scanMode == ScanMode.PORTRAIT_HERO) ScanMode.PURE_SHARPNESS else ScanMode.PORTRAIT_HERO
+                            val nextMode = if (scanMode == ScanMode.PORTRAIT_HERO) ScanMode.PURE_SHARPNESS else ScanMode.PORTRAIT_HERO
+                            scanMode = nextMode
+                            val uri = videoUri
+                            if (uri != null && meta.durationMs > 0L) {
+                                val start = if (trimMode) trimStartMs else 0L
+                                val end = if (trimMode) trimEndMs else meta.durationMs
+                                launchScan(uri, meta, nextMode, start, end)
+                            }
                         }
                         .padding(horizontal = 10.dp, vertical = 7.dp)
                 ) {
@@ -313,26 +441,38 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
+                .onSizeChanged { previewBoxSize = it }
                 .neumorphic(cornerRadius = 22.dp, elevation = 6.dp)
                 .clip(RoundedCornerShape(22.dp))
                 .background(Color(0xFFDFE5EE))
                 .pointerInput(Unit) {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            zoomScale = 1f
+                            panX = 0f
+                            panY = 0f
+                        }
+                    )
+                }
+                .pointerInput(Unit) {
                     detectTransformGestures { _, pan, zoom, _ ->
-                        zoomScale = (zoomScale * zoom).coerceIn(1f, 4f)
-                        if (zoomScale > 1f) {
-                            panX += pan.x; panY += pan.y
+                        val nextZoom = (zoomScale * zoom).coerceIn(1f, 4f)
+                        zoomScale = nextZoom
+                        if (nextZoom > 1f) {
+                            val maxPanX = (previewBoxSize.width * (nextZoom - 1f)) / 2f
+                            val maxPanY = (previewBoxSize.height * (nextZoom - 1f)) / 2f
+                            panX = (panX + pan.x).coerceIn(-maxPanX, maxPanX)
+                            panY = (panY + pan.y).coerceIn(-maxPanY, maxPanY)
                         } else {
-                            panX = 0f; panY = 0f
+                            panX = 0f
+                            panY = 0f
                         }
                     }
                 },
             contentAlignment = Alignment.Center
         ) {
             if (videoUri != null) {
-                AndroidView(
-                    factory = { ctx ->
-                        TextureView(ctx).also { tv -> exoPlayer.setVideoTextureView(tv) }
-                    },
+                Box(
                     modifier = Modifier
                         .aspectRatio(videoAspect.coerceIn(0.3f, 3f))
                         .fillMaxSize()
@@ -340,10 +480,26 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                             scaleX = zoomScale,
                             scaleY = zoomScale,
                             translationX = panX,
-                            translationY = panY,
-                            alpha = (1f + brightness * 0.4f).coerceIn(0.75f, 1f)
+                            translationY = panY
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    AndroidView(
+                        factory = { ctx ->
+                            TextureView(ctx).also { tv -> exoPlayer.setVideoTextureView(tv) }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    val processedBmp = previewBitmap
+                    if (processedBmp != null) {
+                        Image(
+                            bitmap = processedBmp.asImageBitmap(),
+                            contentDescription = "Tone & Crisp Preview",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
                         )
-                )
+                    }
+                }
             } else {
                 Box(
                     modifier = Modifier
@@ -470,11 +626,14 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                             val uri = videoUri ?: return@clickable
                             scope.launch {
                                 isRefiningLocal = true
-                                val best = scanner.findBestInLocalWindow(uri, currentMs, meta, scanMode)
-                                isRefiningLocal = false
-                                if (best != null) {
-                                    seekLive(best.timestampMs, exact = true)
-                                    Toast.makeText(context, "Stillness peak: F${best.frameIndex}", Toast.LENGTH_SHORT).show()
+                                try {
+                                    val best = scanner.findBestInLocalWindow(uri, currentMs, meta, scanMode)
+                                    if (best != null) {
+                                        seekLive(best.timestampMs, exact = true)
+                                        Toast.makeText(context, "Stillness peak: F${best.frameIndex}", Toast.LENGTH_SHORT).show()
+                                    }
+                                } finally {
+                                    isRefiningLocal = false
                                 }
                             }
                         },
@@ -505,8 +664,18 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                 RangeSlider(
                     value = trimStartMs.toFloat()..trimEndMs.coerceAtLeast(trimStartMs).toFloat(),
                     onValueChange = { r ->
-                        trimStartMs = r.start.roundToLong()
-                        trimEndMs = r.endInclusive.roundToLong()
+                        val newStart = r.start.roundToLong()
+                        val newEnd = r.endInclusive.roundToLong()
+                        if (newStart != trimStartMs) {
+                            seekLive(newStart, exact = false)
+                        } else if (newEnd != trimEndMs) {
+                            seekLive(newEnd, exact = false)
+                        }
+                        trimStartMs = newStart
+                        trimEndMs = newEnd
+                    },
+                    onValueChangeFinished = {
+                        seekLive(currentMs, exact = true)
                     },
                     valueRange = 0f..meta.durationMs.toFloat(),
                     modifier = Modifier.weight(1f)
@@ -516,18 +685,9 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                     modifier = Modifier
                         .neumorphic(cornerRadius = 12.dp, elevation = 4.dp, surfaceColor = NeuColors.AccentBlue)
                         .clip(RoundedCornerShape(12.dp))
-                        .clickable(enabled = videoUri != null && !isScanning) {
+                        .clickable(enabled = videoUri != null) {
                             val uri = videoUri ?: return@clickable
-                            scope.launch {
-                                isScanning = true
-                                scanProgress = 0f
-                                val found = scanner.scanQuickPeaks(uri, meta, scanMode, trimStartMs, trimEndMs, maxSamples = 60) { p ->
-                                    scanProgress = p
-                                }
-                                peaks = found
-                                isScanning = false
-                                found.maxByOrNull { it.sharpnessScore }?.let { seekLive(it.timestampMs, exact = true) }
-                            }
+                            launchScan(uri, meta, scanMode, trimStartMs, trimEndMs, maxSamples = 60)
                         }
                         .padding(horizontal = 10.dp, vertical = 6.dp)
                 ) {
@@ -536,7 +696,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
             }
         } else {
             Slider(
-                value = currentMs.toFloat(),
+                value = currentMs.toFloat().coerceIn(0f, meta.durationMs.coerceAtLeast(1L).toFloat()),
                 onValueChange = { seekLive(it.roundToLong(), exact = false) },
                 onValueChangeFinished = { seekLive(currentMs, exact = true) },
                 valueRange = 0f..meta.durationMs.coerceAtLeast(1L).toFloat(),
@@ -585,19 +745,22 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                             .clickable(enabled = !isExporting) {
                                 val uri = videoUri ?: return@clickable
                                 val batch = pinnedQueue.toList()
-                                scope.launch {
-                                    isExporting = true
-                                    var savedCount = 0
-                                    for (pf in batch) {
-                                        val bmp = withContext(Dispatchers.Default) {
-                                            scanner.extractProcessedFrame(uri, pf.timestampMs, brightness, contrast, crispStrength)
+                                runWithStoragePermission {
+                                    scope.launch {
+                                        isExporting = true
+                                        var savedCount = 0
+                                        try {
+                                            for (pf in batch) {
+                                                val bmp = scanner.extractProcessedFrame(uri, pf.timestampMs, brightness, contrast, crispStrength)
+                                                val saved = bmp?.let { savePngToGallery(context, it, pf.frameIndex, meta.dateTakenMs) }
+                                                bmp?.recycle()
+                                                if (saved != null) savedCount++
+                                            }
+                                        } finally {
+                                            isExporting = false
                                         }
-                                        val saved = bmp?.let { savePngToGallery(context, it, pf.frameIndex, meta.dateTakenMs) }
-                                        bmp?.recycle()
-                                        if (saved != null) savedCount++
+                                        Toast.makeText(context, "Exported $savedCount/${batch.size} PNGs", Toast.LENGTH_SHORT).show()
                                     }
-                                    isExporting = false
-                                    Toast.makeText(context, "Exported $savedCount/${batch.size} PNGs", Toast.LENGTH_SHORT).show()
                                 }
                             }
                             .padding(horizontal = 10.dp, vertical = 6.dp)
@@ -658,19 +821,25 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                     .clip(RoundedCornerShape(15.dp))
                     .clickable(enabled = videoUri != null && !isExporting) {
                         val uri = videoUri ?: return@clickable
-                        scope.launch {
-                            isExporting = true
-                            val bmp = withContext(Dispatchers.Default) {
-                                scanner.extractProcessedFrame(uri, currentMs, brightness, contrast, crispStrength)
+                        val targetMs = currentMs
+                        val targetFrame = currentFrame
+                        runWithStoragePermission {
+                            scope.launch {
+                                isExporting = true
+                                val saved = try {
+                                    val bmp = scanner.extractProcessedFrame(uri, targetMs, brightness, contrast, crispStrength)
+                                    val out = bmp?.let { savePngToGallery(context, it, targetFrame, meta.dateTakenMs) }
+                                    bmp?.recycle()
+                                    out
+                                } finally {
+                                    isExporting = false
+                                }
+                                Toast.makeText(
+                                    context,
+                                    if (saved != null) "Saved F$targetFrame PNG" else "Capture failed",
+                                    Toast.LENGTH_SHORT
+                                ).show()
                             }
-                            val saved = bmp?.let { savePngToGallery(context, it, currentFrame, meta.dateTakenMs) }
-                            bmp?.recycle()
-                            isExporting = false
-                            Toast.makeText(
-                                context,
-                                if (saved != null) "Saved F$currentFrame PNG" else "Capture failed",
-                                Toast.LENGTH_SHORT
-                            ).show()
                         }
                     },
                 contentAlignment = Alignment.Center
@@ -693,31 +862,39 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                     .clip(RoundedCornerShape(15.dp))
                     .clickable(enabled = videoUri != null && !isExporting) {
                         val uri = videoUri ?: return@clickable
-                        scope.launch {
-                            isExporting = true
-                            val bmp = withContext(Dispatchers.Default) {
-                                scanner.extractProcessedFrame(uri, currentMs, brightness, contrast, crispStrength)
-                            }
-                            val saved = bmp?.let { savePngToGallery(context, it, currentFrame, meta.dateTakenMs) }
-                            bmp?.recycle()
-                            isExporting = false
-                            if (saved != null) {
-                                val upscaleIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "image/png"
-                                    putExtra(Intent.EXTRA_STREAM, saved)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                    setPackage("com.sandeep.upscalestudio")
+                        val targetMs = currentMs
+                        val targetFrame = currentFrame
+                        runWithStoragePermission {
+                            scope.launch {
+                                isExporting = true
+                                val saved = try {
+                                    val bmp = scanner.extractProcessedFrame(uri, targetMs, brightness, contrast, crispStrength)
+                                    val out = bmp?.let { savePngToGallery(context, it, targetFrame, meta.dateTakenMs) }
+                                    bmp?.recycle()
+                                    out
+                                } finally {
+                                    isExporting = false
                                 }
-                                runCatching { context.startActivity(upscaleIntent) }.onFailure {
-                                    val chooser = Intent.createChooser(
-                                        Intent(Intent.ACTION_SEND).apply {
-                                            type = "image/png"
-                                            putExtra(Intent.EXTRA_STREAM, saved)
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        },
-                                        "Upscale / Edit Still"
-                                    )
-                                    context.startActivity(chooser)
+                                if (saved != null) {
+                                    val upscaleIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "image/png"
+                                        putExtra(Intent.EXTRA_STREAM, saved)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        setPackage("com.sandeep.upscalestudio")
+                                    }
+                                    runCatching { context.startActivity(upscaleIntent) }.onFailure {
+                                        val chooser = Intent.createChooser(
+                                            Intent(Intent.ACTION_SEND).apply {
+                                                type = "image/png"
+                                                putExtra(Intent.EXTRA_STREAM, saved)
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            },
+                                            "Upscale / Edit Still"
+                                        )
+                                        context.startActivity(chooser)
+                                    }
+                                } else {
+                                    Toast.makeText(context, "Export failed", Toast.LENGTH_SHORT).show()
                                 }
                             }
                         }
@@ -738,21 +915,29 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                     .clip(RoundedCornerShape(15.dp))
                     .clickable(enabled = videoUri != null && !isExporting) {
                         val uri = videoUri ?: return@clickable
-                        scope.launch {
-                            isExporting = true
-                            val bmp = withContext(Dispatchers.Default) {
-                                scanner.extractProcessedFrame(uri, currentMs, brightness, contrast, crispStrength)
-                            }
-                            val saved = bmp?.let { savePngToGallery(context, it, currentFrame, meta.dateTakenMs) }
-                            bmp?.recycle()
-                            isExporting = false
-                            if (saved != null) {
-                                val share = Intent(Intent.ACTION_SEND).apply {
-                                    type = "image/png"
-                                    putExtra(Intent.EXTRA_STREAM, saved)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        val targetMs = currentMs
+                        val targetFrame = currentFrame
+                        runWithStoragePermission {
+                            scope.launch {
+                                isExporting = true
+                                val saved = try {
+                                    val bmp = scanner.extractProcessedFrame(uri, targetMs, brightness, contrast, crispStrength)
+                                    val out = bmp?.let { savePngToGallery(context, it, targetFrame, meta.dateTakenMs) }
+                                    bmp?.recycle()
+                                    out
+                                } finally {
+                                    isExporting = false
                                 }
-                                context.startActivity(Intent.createChooser(share, "Share Frame"))
+                                if (saved != null) {
+                                    val share = Intent(Intent.ACTION_SEND).apply {
+                                        type = "image/png"
+                                        putExtra(Intent.EXTRA_STREAM, saved)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(share, "Share Frame"))
+                                } else {
+                                    Toast.makeText(context, "Export failed", Toast.LENGTH_SHORT).show()
+                                }
                             }
                         }
                     },
@@ -765,7 +950,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
 }
 
 private suspend fun savePngToGallery(
-    context: android.content.Context,
+    context: Context,
     bitmap: Bitmap,
     frameIndex: Int,
     dateTakenMs: Long?
@@ -778,14 +963,27 @@ private suspend fun savePngToGallery(
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/FrameDial")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
         }
     }
     val resolver = context.contentResolver
     val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return@withContext null
-    runCatching {
+    val ok = runCatching {
         resolver.openOutputStream(uri)?.use { out ->
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+        } == true
+    }.getOrDefault(false)
+
+    if (!ok) {
+        runCatching { resolver.delete(uri, null, null) }
+        return@withContext null
+    }
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val doneValues = ContentValues().apply {
+            put(MediaStore.Images.Media.IS_PENDING, 0)
         }
-        uri
-    }.getOrNull()
+        runCatching { resolver.update(uri, doneValues, null, null) }
+    }
+    uri
 }

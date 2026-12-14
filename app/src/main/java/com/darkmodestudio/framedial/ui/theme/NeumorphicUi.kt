@@ -1,9 +1,13 @@
 package com.darkmodestudio.framedial.ui.theme
 
+import android.os.Build
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Paint
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.Dp
@@ -30,23 +34,43 @@ fun Modifier.neumorphic(
     val offsetPx = elevation.toPx()
     val blurPx = offsetPx * 1.8f
 
-    drawIntoCanvas { canvas ->
-        val lightPaint = Paint().apply {
-            asFrameworkPaint().apply {
-                isAntiAlias = true
-                color = surfaceColor.toArgb()
-                setShadowLayer(blurPx, -offsetPx, -offsetPx, NeuColors.LightShadow.toArgb())
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        drawIntoCanvas { canvas ->
+            val lightPaint = Paint().apply {
+                asFrameworkPaint().apply {
+                    isAntiAlias = true
+                    color = surfaceColor.toArgb()
+                    setShadowLayer(blurPx, -offsetPx, -offsetPx, NeuColors.LightShadow.toArgb())
+                }
             }
-        }
-        canvas.drawRoundRect(0f, 0f, size.width, size.height, radiusPx, radiusPx, lightPaint)
+            canvas.drawRoundRect(0f, 0f, size.width, size.height, radiusPx, radiusPx, lightPaint)
 
-        val darkPaint = Paint().apply {
-            asFrameworkPaint().apply {
-                isAntiAlias = true
-                color = surfaceColor.toArgb()
-                setShadowLayer(blurPx, offsetPx, offsetPx, NeuColors.DarkShadow.toArgb())
+            val darkPaint = Paint().apply {
+                asFrameworkPaint().apply {
+                    isAntiAlias = true
+                    color = surfaceColor.toArgb()
+                    setShadowLayer(blurPx, offsetPx, offsetPx, NeuColors.DarkShadow.toArgb())
+                }
             }
+            canvas.drawRoundRect(0f, 0f, size.width, size.height, radiusPx, radiusPx, darkPaint)
         }
-        canvas.drawRoundRect(0f, 0f, size.width, size.height, radiusPx, radiusPx, darkPaint)
+    } else {
+        drawRoundRect(
+            color = NeuColors.DarkShadow.copy(alpha = 0.45f),
+            topLeft = Offset(offsetPx * 0.5f, offsetPx * 0.5f),
+            size = size,
+            cornerRadius = CornerRadius(radiusPx, radiusPx)
+        )
+        drawRoundRect(
+            color = surfaceColor,
+            size = size,
+            cornerRadius = CornerRadius(radiusPx, radiusPx)
+        )
+        drawRoundRect(
+            color = NeuColors.LightShadow.copy(alpha = 0.7f),
+            size = size,
+            cornerRadius = CornerRadius(radiusPx, radiusPx),
+            style = Stroke(width = 1.dp.toPx())
+        )
     }
 }

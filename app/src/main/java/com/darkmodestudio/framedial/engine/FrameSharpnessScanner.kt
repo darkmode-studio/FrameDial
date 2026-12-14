@@ -7,6 +7,8 @@ import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.Rect
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -23,6 +25,7 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.android.asCoroutineDispatcher
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.tasks.await
@@ -73,7 +76,10 @@ class FrameSharpnessScanner(private val context: Context) {
             val dur = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
             val w = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 720
             val h = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 1280
-            val fps = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)?.toFloatOrNull() ?: 30f
+            val fps = extractVideoFps(uri)
+                ?: mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)?.toFloatOrNull()
+                    ?.takeIf { it in 1f..240f }
+                ?: 30f
             val dateStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE)
             val dateMs = parseMediaDate(dateStr)
             VideoMeta(dur, fps, w, h, dateMs)
@@ -81,6 +87,28 @@ class FrameSharpnessScanner(private val context: Context) {
             VideoMeta(0L, 30f, 720, 1280, null)
         } finally {
             runCatching { mmr.release() }
+        }
+    }
+
+    private fun extractVideoFps(uri: Uri): Float? {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(context, uri, null)
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("video/") && format.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                    val floatFps = runCatching { format.getFloat(MediaFormat.KEY_FRAME_RATE) }.getOrNull()
+                    if (floatFps != null && floatFps in 1f..240f) return floatFps
+                    val intFps = runCatching { format.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat() }.getOrNull()
+                    if (intFps != null && intFps in 1f..240f) return intFps
+                }
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { extractor.release() }
         }
     }
 
@@ -94,6 +122,15 @@ class FrameSharpnessScanner(private val context: Context) {
             if (parsed != null) return parsed
         }
         return null
+    }
+
+    private fun ensureSoftwareArgb8888(bitmap: Bitmap): Bitmap {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && bitmap.config == Bitmap.Config.HARDWARE) {
+            val copy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+            bitmap.recycle()
+            return copy
+        }
+        return bitmap
     }
 
     @OptIn(UnstableApi::class)
@@ -124,8 +161,9 @@ class FrameSharpnessScanner(private val context: Context) {
                     for (i in 0 until sampleCount) {
                         coroutineContext.ensureActive()
                         val tsMs = (start + i * stepMs + stepMs / 2).coerceIn(start, end)
-                        val bmp = runCatching { extractor.getFrame(tsMs).get().bitmap }.getOrNull()
-                        if (bmp != null) {
+                        val rawBmp = runCatching { extractor.getFrame(tsMs).get().bitmap }.getOrNull()
+                        if (rawBmp != null) {
+                            val bmp = ensureSoftwareArgb8888(rawBmp)
                             candidates.add(scoreBitmap(bmp, tsMs, meta.fps, mode))
                             bmp.recycle()
                         }
@@ -141,12 +179,13 @@ class FrameSharpnessScanner(private val context: Context) {
                 for (i in 0 until sampleCount) {
                     coroutineContext.ensureActive()
                     val tsMs = (start + i * stepMs + stepMs / 2).coerceIn(start, end)
-                    val bmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    val rawBmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                         mmr.getScaledFrameAtTime(tsMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 360, 640)
                     } else {
                         mmr.getFrameAtTime(tsMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                     }
-                    if (bmp != null) {
+                    if (rawBmp != null) {
+                        val bmp = ensureSoftwareArgb8888(rawBmp)
                         candidates.add(scoreBitmap(bmp, tsMs, meta.fps, mode))
                         bmp.recycle()
                     }
@@ -187,10 +226,13 @@ class FrameSharpnessScanner(private val context: Context) {
         if (meta.durationMs <= 0L) return@withContext null
         val startMs = (centerMs - 900L).coerceAtLeast(0L)
         val endMs = (centerMs + 900L).coerceAtMost(meta.durationMs)
-        val stepMs = (1000f / meta.fps * 2f).toLong().coerceAtLeast(50L)
+        val stepMs = (1000f / meta.fps.coerceAtLeast(1f) * 2f).toLong().coerceAtLeast(50L)
 
         var best: PeakFrame? = null
         var prevBmp: Bitmap? = null
+        var firstScored: PeakFrame? = null
+        var appliedFirstMotion = false
+
         try {
             FrameExtractor.Builder(context, MediaItem.fromUri(uri))
                 .setSeekParameters(SeekParameters.EXACT)
@@ -200,18 +242,32 @@ class FrameSharpnessScanner(private val context: Context) {
                     var t = startMs
                     while (t <= endMs) {
                         coroutineContext.ensureActive()
-                        val bmp = runCatching { extractor.getFrame(t).get().bitmap }.getOrNull()
-                        if (bmp != null) {
+                        val rawBmp = runCatching { extractor.getFrame(t).get().bitmap }.getOrNull()
+                        if (rawBmp != null) {
+                            val bmp = ensureSoftwareArgb8888(rawBmp)
                             val scored = scoreBitmap(bmp, t, meta.fps, mode)
-                            val motion = prevBmp?.let { computeMeanMotionDiff(it, bmp) } ?: 0f
-                            val stillnessWeight = 1.0 / (1.0 + motion * 0.08)
-                            val adjusted = scored.copy(sharpnessScore = scored.sharpnessScore * stillnessWeight)
-
-                            prevBmp?.recycle()
-                            prevBmp = bmp
-                            if (best == null || adjusted.sharpnessScore > best!!.sharpnessScore) {
-                                best = adjusted
+                            val prev = prevBmp
+                            if (prev == null) {
+                                firstScored = scored
+                            } else {
+                                val motion = computeMeanMotionDiff(prev, bmp)
+                                val stillnessWeight = 1.0 / (1.0 + motion * 0.08)
+                                if (!appliedFirstMotion && firstScored != null) {
+                                    appliedFirstMotion = true
+                                    val firstAdjusted = firstScored!!.copy(
+                                        sharpnessScore = firstScored!!.sharpnessScore * stillnessWeight
+                                    )
+                                    if (best == null || firstAdjusted.sharpnessScore > best!!.sharpnessScore) {
+                                        best = firstAdjusted
+                                    }
+                                }
+                                val adjusted = scored.copy(sharpnessScore = scored.sharpnessScore * stillnessWeight)
+                                if (best == null || adjusted.sharpnessScore > best!!.sharpnessScore) {
+                                    best = adjusted
+                                }
+                                prev.recycle()
                             }
+                            prevBmp = bmp
                         }
                         t += stepMs
                     }
@@ -222,7 +278,7 @@ class FrameSharpnessScanner(private val context: Context) {
         } finally {
             prevBmp?.recycle()
         }
-        best
+        best ?: firstScored
     }
 
     private fun computeMeanMotionDiff(a: Bitmap, b: Bitmap): Float {
@@ -249,32 +305,43 @@ class FrameSharpnessScanner(private val context: Context) {
     }
 
     @OptIn(UnstableApi::class)
-    suspend fun extractFullResFrame(uri: Uri, timestampMs: Long): Bitmap? =
+    private suspend fun extractFrame(uri: Uri, timestampMs: Long, maxHeight: Int? = null): Bitmap? =
         withContext(extractorDispatcher) {
             val fromExtractor = try {
-                FrameExtractor.Builder(context, MediaItem.fromUri(uri))
+                val builder = FrameExtractor.Builder(context, MediaItem.fromUri(uri))
                     .setSeekParameters(SeekParameters.EXACT)
                     .setMediaCodecSelector(MediaCodecSelector.DEFAULT)
-                    .build().use { extractor ->
-                        runCatching { extractor.getFrame(timestampMs).get().bitmap }.getOrNull()
-                    }
+                if (maxHeight != null) {
+                    builder.setEffects(listOf(Presentation.createForHeight(maxHeight)))
+                }
+                builder.build().use { extractor ->
+                    runCatching { extractor.getFrame(timestampMs).get().bitmap }.getOrNull()
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
                 null
             }
-            if (fromExtractor != null) return@withContext fromExtractor
+            if (fromExtractor != null) return@withContext ensureSoftwareArgb8888(fromExtractor)
 
             val mmr = MediaMetadataRetriever()
             try {
                 mmr.setDataSource(context, uri)
-                mmr.getFrameAtTime(timestampMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                val raw = if (maxHeight != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    mmr.getScaledFrameAtTime(timestampMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST, maxHeight * 16 / 9, maxHeight)
+                } else {
+                    mmr.getFrameAtTime(timestampMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                }
+                raw?.let { ensureSoftwareArgb8888(it) }
             } catch (_: Throwable) {
                 null
             } finally {
                 runCatching { mmr.release() }
             }
         }
+
+    suspend fun extractFullResFrame(uri: Uri, timestampMs: Long): Bitmap? =
+        extractFrame(uri, timestampMs, maxHeight = null)
 
     /**
      * Extracts full-res frame and applies user's Tone (brightness/contrast) + Crisp Unsharp Mask.
@@ -286,7 +353,35 @@ class FrameSharpnessScanner(private val context: Context) {
         contrast: Float,   // 0.75f..1.45f
         crispAmount: Float // 0f..1f
     ): Bitmap? {
-        var bmp = extractFullResFrame(uri, timestampMs) ?: return null
+        val raw = extractFullResFrame(uri, timestampMs) ?: return null
+        return withContext(Dispatchers.Default) {
+            processBitmapToneAndCrisp(raw, brightness, contrast, crispAmount)
+        }
+    }
+
+    /**
+     * Fast 720p preview frame with Tone + Crisp applied for live preview.
+     */
+    suspend fun extractPreviewProcessedFrame(
+        uri: Uri,
+        timestampMs: Long,
+        brightness: Float,
+        contrast: Float,
+        crispAmount: Float
+    ): Bitmap? {
+        val raw = extractFrame(uri, timestampMs, maxHeight = 720) ?: return null
+        return withContext(Dispatchers.Default) {
+            processBitmapToneAndCrisp(raw, brightness, contrast, crispAmount)
+        }
+    }
+
+    private fun processBitmapToneAndCrisp(
+        input: Bitmap,
+        brightness: Float,
+        contrast: Float,
+        crispAmount: Float
+    ): Bitmap {
+        var bmp = input
 
         // Apply Tone (Brightness + Contrast) if non-default
         if (abs(brightness) > 0.01f || abs(contrast - 1f) > 0.01f) {
@@ -313,24 +408,35 @@ class FrameSharpnessScanner(private val context: Context) {
 
         val w = bmp.width
         val h = bmp.height
-        val src = IntArray(w * h)
-        bmp.getPixels(src, 0, w, 0, 0, w, h)
-        bmp.recycle()
+        val pixels = IntArray(w * h)
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
 
-        val dst = src.copyOf()
+        val out = if (bmp.isMutable) {
+            bmp
+        } else {
+            bmp.recycle()
+            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        }
+
+        // 3-row sliding buffer avoids allocating a second full-frame IntArray
+        var prevRow = IntArray(w)
+        var currRow = IntArray(w)
+        var nextRow = IntArray(w)
+        System.arraycopy(pixels, 0, prevRow, 0, w)
+        System.arraycopy(pixels, w, currRow, 0, w)
+        System.arraycopy(pixels, 2 * w, nextRow, 0, w)
+
         val amount = crispAmount * 0.75f
         val threshold = 6
 
         for (y in 1 until h - 1) {
-            val row = y * w
-            val up = (y - 1) * w
-            val dn = (y + 1) * w
+            val rowOffset = y * w
             for (x in 1 until w - 1) {
-                val c = src[row + x]
-                val u = src[up + x]
-                val d = src[dn + x]
-                val l = src[row + x - 1]
-                val r = src[row + x + 1]
+                val c = currRow[x]
+                val u = prevRow[x]
+                val d = nextRow[x]
+                val l = currRow[x - 1]
+                val r = currRow[x + 1]
 
                 val cr = (c shr 16) and 0xFF
                 val cg = (c shr 8) and 0xFF
@@ -348,12 +454,18 @@ class FrameSharpnessScanner(private val context: Context) {
                 val outG = if (abs(diffG) > threshold) (cg + (diffG * amount).toInt()).coerceIn(0, 255) else cg
                 val outB = if (abs(diffB) > threshold) (cb + (diffB * amount).toInt()).coerceIn(0, 255) else cb
 
-                dst[row + x] = (0xFF shl 24) or (outR shl 16) or (outG shl 8) or outB
+                pixels[rowOffset + x] = (0xFF shl 24) or (outR shl 16) or (outG shl 8) or outB
+            }
+            if (y + 2 < h) {
+                val tmp = prevRow
+                prevRow = currRow
+                currRow = nextRow
+                nextRow = tmp
+                System.arraycopy(pixels, (y + 2) * w, nextRow, 0, w)
             }
         }
 
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        out.setPixels(dst, 0, w, 0, 0, w, h)
+        out.setPixels(pixels, 0, w, 0, 0, w, h)
         return out
     }
 
@@ -365,7 +477,7 @@ class FrameSharpnessScanner(private val context: Context) {
     ): PeakFrame {
         val globalTenengrad = computeTenengrad(bitmap, Rect(0, 0, bitmap.width, bitmap.height))
         val faces = runCatching { faceDetector.process(InputImage.fromBitmap(bitmap, 0)).await() }.getOrElse { emptyList() }
-        val frameIdx = ((timestampMs / 1000f) * fps).toInt()
+        val frameIdx = ((timestampMs / 1000f) * fps.coerceAtLeast(1f)).toInt()
 
         if (faces.isEmpty()) {
             return PeakFrame(timestampMs, frameIdx, globalTenengrad * 0.4, false)

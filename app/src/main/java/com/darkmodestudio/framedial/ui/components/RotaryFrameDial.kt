@@ -1,5 +1,6 @@
 package com.darkmodestudio.framedial.ui.components
 
+import android.os.Build
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Box
@@ -15,6 +16,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -29,7 +31,6 @@ import com.darkmodestudio.framedial.ui.theme.NeuColors
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
-import kotlin.math.roundToInt
 import kotlin.math.sin
 
 @Composable
@@ -44,6 +45,8 @@ fun NeumorphicDial(
     dialSize: Dp = 148.dp
 ) {
     val haptic = LocalHapticFeedback.current
+    val currentOnStepDelta by rememberUpdatedState(onStepDelta)
+    val currentOnDragFinished by rememberUpdatedState(onDragFinished)
     var visualAngleDeg by remember { mutableFloatStateOf(0f) }
     var pendingDeg by remember { mutableFloatStateOf(0f) }
     var lastTouchAngle by remember { mutableStateOf<Float?>(null) }
@@ -64,12 +67,12 @@ fun NeumorphicDial(
                         onDragEnd = {
                             lastTouchAngle = null
                             pendingDeg = 0f
-                            onDragFinished()
+                            currentOnDragFinished()
                         },
                         onDragCancel = {
                             lastTouchAngle = null
                             pendingDeg = 0f
-                            onDragFinished()
+                            currentOnDragFinished()
                         },
                         onDrag = { change, _ ->
                             change.consume()
@@ -87,7 +90,7 @@ fun NeumorphicDial(
                             if (steps != 0) {
                                 pendingDeg -= steps * degreesPerStep
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onStepDelta(steps)
+                                currentOnStepDelta(steps)
                             }
                             lastTouchAngle = newAngle
                         }
@@ -121,24 +124,39 @@ fun NeumorphicDial(
                 val shadowOffset = 6.dp.toPx()
                 val shadowBlur = 11.dp.toPx()
 
-                drawIntoCanvas { canvas ->
-                    val lightPaint = Paint().apply {
-                        asFrameworkPaint().apply {
-                            isAntiAlias = true
-                            color = NeuColors.Surface.toArgb()
-                            setShadowLayer(shadowBlur, -shadowOffset, -shadowOffset, NeuColors.LightShadow.toArgb())
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    drawIntoCanvas { canvas ->
+                        val lightPaint = Paint().apply {
+                            asFrameworkPaint().apply {
+                                isAntiAlias = true
+                                color = NeuColors.Surface.toArgb()
+                                setShadowLayer(shadowBlur, -shadowOffset, -shadowOffset, NeuColors.LightShadow.toArgb())
+                            }
                         }
-                    }
-                    canvas.drawCircle(center, knobRadius, lightPaint)
+                        canvas.drawCircle(center, knobRadius, lightPaint)
 
-                    val darkPaint = Paint().apply {
-                        asFrameworkPaint().apply {
-                            isAntiAlias = true
-                            color = NeuColors.Surface.toArgb()
-                            setShadowLayer(shadowBlur, shadowOffset, shadowOffset, NeuColors.DarkShadow.toArgb())
+                        val darkPaint = Paint().apply {
+                            asFrameworkPaint().apply {
+                                isAntiAlias = true
+                                color = NeuColors.Surface.toArgb()
+                                setShadowLayer(shadowBlur, shadowOffset, shadowOffset, NeuColors.DarkShadow.toArgb())
+                            }
                         }
+                        canvas.drawCircle(center, knobRadius, darkPaint)
                     }
-                    canvas.drawCircle(center, knobRadius, darkPaint)
+                } else {
+                    drawCircle(
+                        color = NeuColors.DarkShadow.copy(alpha = 0.45f),
+                        radius = knobRadius,
+                        center = center + Offset(shadowOffset * 0.5f, shadowOffset * 0.5f)
+                    )
+                    drawCircle(color = NeuColors.Surface, radius = knobRadius, center = center)
+                    drawCircle(
+                        color = NeuColors.LightShadow.copy(alpha = 0.7f),
+                        radius = knobRadius,
+                        center = center,
+                        style = Stroke(width = 1.dp.toPx())
+                    )
                 }
 
                 // Rotating pill indicator notch
