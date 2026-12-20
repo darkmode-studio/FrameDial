@@ -33,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.ChevronLeft
@@ -146,7 +147,10 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
     var showTonePanel by remember { mutableStateOf(false) }
     var brightness by remember { mutableFloatStateOf(0f) }     // -0.25..+0.25
     var contrast by remember { mutableFloatStateOf(1f) }       // 0.75..1.45
+    var saturation by remember { mutableFloatStateOf(1f) }     // 0.5..1.5
     var crispStrength by remember { mutableFloatStateOf(0.5f) } // 0..1f
+    var exportFormat by remember { mutableStateOf(ExportFormat.PNG) }
+    var batchProgressText by remember { mutableStateOf<String?>(null) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
     var zoomScale by remember { mutableFloatStateOf(1f) }
@@ -309,8 +313,8 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
         previewBitmap = null
     }
 
-    val hasActiveToneOrCrisp = abs(brightness) > 0.01f || abs(contrast - 1f) > 0.01f || crispStrength > 0.05f
-    LaunchedEffect(videoUri, currentMs, brightness, contrast, crispStrength, showTonePanel) {
+    val hasActiveToneOrCrisp = abs(brightness) > 0.01f || abs(contrast - 1f) > 0.01f || abs(saturation - 1f) > 0.01f || crispStrength > 0.05f
+    LaunchedEffect(videoUri, currentMs, brightness, contrast, saturation, crispStrength, showTonePanel) {
         val uri = videoUri
         if (uri == null || !hasActiveToneOrCrisp) {
             previewBitmap = null
@@ -318,7 +322,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
         }
         delay(90L)
         val processed = runCatching {
-            scanner.extractPreviewProcessedFrame(uri, currentMs, brightness, contrast, crispStrength)
+            scanner.extractPreviewProcessedFrame(uri, currentMs, brightness, contrast, crispStrength, saturation)
         }.getOrNull()
         if (processed != null) {
             previewBitmap = processed
@@ -552,12 +556,61 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Sat", color = NeuColors.TextMuted, fontSize = 11.sp, modifier = Modifier.width(52.dp))
+                    Slider(
+                        value = saturation,
+                        onValueChange = { saturation = it },
+                        valueRange = 0.5f..1.5f,
+                        modifier = Modifier.weight(1f).height(28.dp)
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Crisp", color = NeuColors.AccentBlue, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(52.dp))
                     Slider(
                         value = crispStrength,
                         onValueChange = { crispStrength = it },
                         valueRange = 0f..1f,
                         modifier = Modifier.weight(1f).height(28.dp)
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ExportFormat.entries.forEach { fmt ->
+                        val active = exportFormat == fmt
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (active) NeuColors.AccentBlue else NeuColors.TrackInset)
+                                .clickable { exportFormat = fmt }
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = fmt.label,
+                                color = if (active) Color.White else NeuColors.TextMuted,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        text = "Reset",
+                        color = NeuColors.AccentAmber,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                brightness = 0f
+                                contrast = 1f
+                                saturation = 1f
+                                crispStrength = 0.5f
+                            }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
                     )
                 }
             }
@@ -750,16 +803,25 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                                         isExporting = true
                                         var savedCount = 0
                                         try {
-                                            for (pf in batch) {
-                                                val bmp = scanner.extractProcessedFrame(uri, pf.timestampMs, brightness, contrast, crispStrength)
-                                                val saved = bmp?.let { savePngToGallery(context, it, pf.frameIndex, meta.dateTakenMs) }
-                                                bmp?.recycle()
+                                            scanner.extractProcessedFramesBatch(
+                                                uri = uri,
+                                                timestampsMs = batch.map { it.timestampMs },
+                                                brightness = brightness,
+                                                contrast = contrast,
+                                                crispAmount = crispStrength,
+                                                saturation = saturation
+                                            ) { idx, bmp ->
+                                                batchProgressText = "${idx + 1}/${batch.size}"
+                                                val pf = batch[idx]
+                                                val saved = saveFrameToGallery(context, bmp, pf.frameIndex, meta.dateTakenMs, exportFormat)
+                                                bmp.recycle()
                                                 if (saved != null) savedCount++
                                             }
                                         } finally {
+                                            batchProgressText = null
                                             isExporting = false
                                         }
-                                        Toast.makeText(context, "Exported $savedCount/${batch.size} PNGs", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(context, "Exported $savedCount/${batch.size} ${exportFormat.label}s", Toast.LENGTH_SHORT).show()
                                     }
                                 }
                             }
@@ -767,8 +829,19 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             Icon(Icons.Rounded.Download, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
-                            Text("All (${pinnedQueue.size})", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text(batchProgressText ?: "All (${pinnedQueue.size})", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
+                    }
+                }
+                item {
+                    Box(
+                        modifier = Modifier
+                            .neumorphic(cornerRadius = 12.dp, elevation = 3.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(enabled = !isExporting) { pinnedQueue = emptyList() }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text("Clear", color = NeuColors.TextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -827,8 +900,8 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                             scope.launch {
                                 isExporting = true
                                 val saved = try {
-                                    val bmp = scanner.extractProcessedFrame(uri, targetMs, brightness, contrast, crispStrength)
-                                    val out = bmp?.let { savePngToGallery(context, it, targetFrame, meta.dateTakenMs) }
+                                    val bmp = scanner.extractProcessedFrame(uri, targetMs, brightness, contrast, crispStrength, saturation)
+                                    val out = bmp?.let { saveFrameToGallery(context, it, targetFrame, meta.dateTakenMs, exportFormat) }
                                     bmp?.recycle()
                                     out
                                 } finally {
@@ -836,7 +909,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                                 }
                                 Toast.makeText(
                                     context,
-                                    if (saved != null) "Saved F$targetFrame PNG" else "Capture failed",
+                                    if (saved != null) "Saved F$targetFrame ${exportFormat.label}" else "Capture failed",
                                     Toast.LENGTH_SHORT
                                 ).show()
                             }
@@ -850,7 +923,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                     } else {
                         Icon(Icons.Rounded.CameraAlt, contentDescription = null, tint = Color.White, modifier = Modifier.size(19.dp))
                     }
-                    Text("Capture PNG", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                    Text("Capture ${exportFormat.label}", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                 }
             }
 
@@ -868,8 +941,8 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                             scope.launch {
                                 isExporting = true
                                 val saved = try {
-                                    val bmp = scanner.extractProcessedFrame(uri, targetMs, brightness, contrast, crispStrength)
-                                    val out = bmp?.let { savePngToGallery(context, it, targetFrame, meta.dateTakenMs) }
+                                    val bmp = scanner.extractProcessedFrame(uri, targetMs, brightness, contrast, crispStrength, saturation)
+                                    val out = bmp?.let { saveFrameToGallery(context, it, targetFrame, meta.dateTakenMs, exportFormat) }
                                     bmp?.recycle()
                                     out
                                 } finally {
@@ -877,7 +950,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                                 }
                                 if (saved != null) {
                                     val upscaleIntent = Intent(Intent.ACTION_SEND).apply {
-                                        type = "image/png"
+                                        type = exportFormat.mimeType
                                         putExtra(Intent.EXTRA_STREAM, saved)
                                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                         setPackage("com.sandeep.upscalestudio")
@@ -885,7 +958,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                                     runCatching { context.startActivity(upscaleIntent) }.onFailure {
                                         val chooser = Intent.createChooser(
                                             Intent(Intent.ACTION_SEND).apply {
-                                                type = "image/png"
+                                                type = exportFormat.mimeType
                                                 putExtra(Intent.EXTRA_STREAM, saved)
                                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                             },
@@ -908,6 +981,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                 }
             }
 
+            // 1-Tap Send to Subject Lift Studio
             Box(
                 modifier = Modifier
                     .size(48.dp)
@@ -921,8 +995,57 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                             scope.launch {
                                 isExporting = true
                                 val saved = try {
-                                    val bmp = scanner.extractProcessedFrame(uri, targetMs, brightness, contrast, crispStrength)
-                                    val out = bmp?.let { savePngToGallery(context, it, targetFrame, meta.dateTakenMs) }
+                                    val bmp = scanner.extractProcessedFrame(uri, targetMs, brightness, contrast, crispStrength, saturation)
+                                    val out = bmp?.let { saveFrameToGallery(context, it, targetFrame, meta.dateTakenMs, exportFormat) }
+                                    bmp?.recycle()
+                                    out
+                                } finally {
+                                    isExporting = false
+                                }
+                                if (saved != null) {
+                                    val liftIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = exportFormat.mimeType
+                                        putExtra(Intent.EXTRA_STREAM, saved)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        setPackage("com.sandeep.subjectlift")
+                                    }
+                                    runCatching { context.startActivity(liftIntent) }.onFailure {
+                                        val chooser = Intent.createChooser(
+                                            Intent(Intent.ACTION_SEND).apply {
+                                                type = exportFormat.mimeType
+                                                putExtra(Intent.EXTRA_STREAM, saved)
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            },
+                                            "Open in Subject Lift"
+                                        )
+                                        context.startActivity(chooser)
+                                    }
+                                } else {
+                                    Toast.makeText(context, "Export failed", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Rounded.ContentCut, contentDescription = "Subject Lift", tint = NeuColors.AccentAmber, modifier = Modifier.size(19.dp))
+            }
+
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .neumorphic(cornerRadius = 15.dp, elevation = 5.dp)
+                    .clip(RoundedCornerShape(15.dp))
+                    .clickable(enabled = videoUri != null && !isExporting) {
+                        val uri = videoUri ?: return@clickable
+                        val targetMs = currentMs
+                        val targetFrame = currentFrame
+                        runWithStoragePermission {
+                            scope.launch {
+                                isExporting = true
+                                val saved = try {
+                                    val bmp = scanner.extractProcessedFrame(uri, targetMs, brightness, contrast, crispStrength, saturation)
+                                    val out = bmp?.let { saveFrameToGallery(context, it, targetFrame, meta.dateTakenMs, exportFormat) }
                                     bmp?.recycle()
                                     out
                                 } finally {
@@ -930,7 +1053,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                                 }
                                 if (saved != null) {
                                     val share = Intent(Intent.ACTION_SEND).apply {
-                                        type = "image/png"
+                                        type = exportFormat.mimeType
                                         putExtra(Intent.EXTRA_STREAM, saved)
                                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                     }
@@ -949,15 +1072,28 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
     }
 }
 
-private suspend fun savePngToGallery(
+enum class ExportFormat(
+    val label: String,
+    val ext: String,
+    val mimeType: String,
+    val quality: Int
+) {
+    PNG("PNG", "png", "image/png", 100),
+    JPG("JPG", "jpg", "image/jpeg", 95),
+    WEBP("WebP", "webp", "image/webp", 92)
+}
+
+private suspend fun saveFrameToGallery(
     context: Context,
     bitmap: Bitmap,
     frameIndex: Int,
-    dateTakenMs: Long?
+    dateTakenMs: Long?,
+    format: ExportFormat = ExportFormat.PNG
 ): Uri? = withContext(Dispatchers.IO) {
+    val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
     val values = ContentValues().apply {
-        put(MediaStore.Images.Media.DISPLAY_NAME, "FrameDial_F${frameIndex}_${System.currentTimeMillis()}.png")
-        put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+        put(MediaStore.Images.Media.DISPLAY_NAME, "FrameDial_${stamp}_F${frameIndex}.${format.ext}")
+        put(MediaStore.Images.Media.MIME_TYPE, format.mimeType)
         if (dateTakenMs != null) {
             put(MediaStore.Images.Media.DATE_TAKEN, dateTakenMs)
         }
@@ -968,9 +1104,19 @@ private suspend fun savePngToGallery(
     }
     val resolver = context.contentResolver
     val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return@withContext null
+    val compressFmt = when (format) {
+        ExportFormat.PNG -> Bitmap.CompressFormat.PNG
+        ExportFormat.JPG -> Bitmap.CompressFormat.JPEG
+        ExportFormat.WEBP -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Bitmap.CompressFormat.WEBP_LOSSY
+        } else {
+            @Suppress("DEPRECATION")
+            Bitmap.CompressFormat.WEBP
+        }
+    }
     val ok = runCatching {
         resolver.openOutputStream(uri)?.use { out ->
-            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            bitmap.compress(compressFmt, format.quality, out)
         } == true
     }.getOrDefault(false)
 
