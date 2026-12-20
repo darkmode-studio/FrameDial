@@ -375,14 +375,13 @@ class FrameSharpnessScanner(private val context: Context) {
         onEach: suspend (index: Int, bitmap: Bitmap) -> Unit
     ) {
         if (timestampsMs.isEmpty()) return
-        val extracted = withContext(extractorDispatcher) {
-            var usedExtractor = false
+        withContext(extractorDispatcher) {
+            val succeededIndices = mutableSetOf<Int>()
             try {
                 FrameExtractor.Builder(context, MediaItem.fromUri(uri))
                     .setSeekParameters(SeekParameters.EXACT)
                     .setMediaCodecSelector(MediaCodecSelector.DEFAULT)
                     .build().use { extractor ->
-                        usedExtractor = true
                         for ((idx, tsMs) in timestampsMs.withIndex()) {
                             coroutineContext.ensureActive()
                             val rawBmp = runCatching { extractor.getFrame(tsMs).get().bitmap }.getOrNull()
@@ -391,36 +390,43 @@ class FrameSharpnessScanner(private val context: Context) {
                             val processed = withContext(Dispatchers.Default) {
                                 processBitmapToneAndCrisp(sw, brightness, contrast, crispAmount, saturation)
                             }
-                            onEach(idx, processed)
+                            succeededIndices.add(idx)
+                            withContext(Dispatchers.Main) {
+                                onEach(idx, processed)
+                            }
                         }
                     }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
-                if (!usedExtractor) {
-                    val mmr = MediaMetadataRetriever()
-                    try {
-                        mmr.setDataSource(context, uri)
-                        for ((idx, tsMs) in timestampsMs.withIndex()) {
-                            coroutineContext.ensureActive()
-                            val rawBmp = mmr.getFrameAtTime(tsMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
-                                ?: continue
-                            val sw = ensureSoftwareArgb8888(rawBmp)
-                            val processed = withContext(Dispatchers.Default) {
-                                processBitmapToneAndCrisp(sw, brightness, contrast, crispAmount, saturation)
-                            }
+                // Fall through to MediaMetadataRetriever for any remaining indices
+            }
+
+            if (succeededIndices.size < timestampsMs.size) {
+                val mmr = MediaMetadataRetriever()
+                try {
+                    mmr.setDataSource(context, uri)
+                    for ((idx, tsMs) in timestampsMs.withIndex()) {
+                        if (idx in succeededIndices) continue
+                        coroutineContext.ensureActive()
+                        val rawBmp = mmr.getFrameAtTime(tsMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                            ?: continue
+                        val sw = ensureSoftwareArgb8888(rawBmp)
+                        val processed = withContext(Dispatchers.Default) {
+                            processBitmapToneAndCrisp(sw, brightness, contrast, crispAmount, saturation)
+                        }
+                        withContext(Dispatchers.Main) {
                             onEach(idx, processed)
                         }
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Throwable) {
-                    } finally {
-                        runCatching { mmr.release() }
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                } finally {
+                    runCatching { mmr.release() }
                 }
             }
         }
-        Unit
     }
 
     /**

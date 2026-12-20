@@ -39,7 +39,7 @@ import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ContentCut
+import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Tune
@@ -167,7 +167,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
         if (granted && action != null) {
             action()
         } else if (!granted) {
-            Toast.makeText(context, "Storage permission required to save PNGs", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "Storage permission required to save images", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -285,6 +285,8 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
         val uri = videoUri ?: return@LaunchedEffect
         activeScanJob?.cancel()
         peaks = emptyList()
+        scanProgress = 0f
+        videoAspect = 9f / 16f
         previewBitmap = null
         try {
             val loadedMeta = withContext(Dispatchers.IO) { scanner.readMetadata(uri) }
@@ -314,7 +316,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
     }
 
     val hasActiveToneOrCrisp = abs(brightness) > 0.01f || abs(contrast - 1f) > 0.01f || abs(saturation - 1f) > 0.01f || crispStrength > 0.05f
-    LaunchedEffect(videoUri, currentMs, brightness, contrast, saturation, crispStrength, showTonePanel) {
+    LaunchedEffect(videoUri, currentMs, brightness, contrast, saturation, crispStrength) {
         val uri = videoUri
         if (uri == null || !hasActiveToneOrCrisp) {
             previewBitmap = null
@@ -400,7 +402,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        Icons.Rounded.ContentCut,
+                        Icons.Rounded.Crop,
                         contentDescription = "Trim Range",
                         tint = if (trimMode) NeuColors.AccentBlue else NeuColors.TextPrimary,
                         modifier = Modifier.size(18.dp)
@@ -813,8 +815,11 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                                             ) { idx, bmp ->
                                                 batchProgressText = "${idx + 1}/${batch.size}"
                                                 val pf = batch[idx]
-                                                val saved = saveFrameToGallery(context, bmp, pf.frameIndex, meta.dateTakenMs, exportFormat)
-                                                bmp.recycle()
+                                                val saved = try {
+                                                    saveFrameToGallery(context, bmp, pf.frameIndex, meta.dateTakenMs, exportFormat)
+                                                } finally {
+                                                    bmp.recycle()
+                                                }
                                                 if (saved != null) savedCount++
                                             }
                                         } finally {

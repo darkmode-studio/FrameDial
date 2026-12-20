@@ -50,6 +50,8 @@ fun NeumorphicDial(
     var visualAngleDeg by remember { mutableFloatStateOf(0f) }
     var pendingDeg by remember { mutableFloatStateOf(0f) }
     var lastTouchAngle by remember { mutableStateOf<Float?>(null) }
+    val lightShadowPaint = remember { Paint() }
+    val darkShadowPaint = remember { Paint() }
 
     Column(
         modifier = modifier,
@@ -126,23 +128,19 @@ fun NeumorphicDial(
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     drawIntoCanvas { canvas ->
-                        val lightPaint = Paint().apply {
-                            asFrameworkPaint().apply {
-                                isAntiAlias = true
-                                color = NeuColors.Surface.toArgb()
-                                setShadowLayer(shadowBlur, -shadowOffset, -shadowOffset, NeuColors.LightShadow.toArgb())
-                            }
+                        lightShadowPaint.asFrameworkPaint().apply {
+                            isAntiAlias = true
+                            color = NeuColors.Surface.toArgb()
+                            setShadowLayer(shadowBlur, -shadowOffset, -shadowOffset, NeuColors.LightShadow.toArgb())
                         }
-                        canvas.drawCircle(center, knobRadius, lightPaint)
+                        canvas.drawCircle(center, knobRadius, lightShadowPaint)
 
-                        val darkPaint = Paint().apply {
-                            asFrameworkPaint().apply {
-                                isAntiAlias = true
-                                color = NeuColors.Surface.toArgb()
-                                setShadowLayer(shadowBlur, shadowOffset, shadowOffset, NeuColors.DarkShadow.toArgb())
-                            }
+                        darkShadowPaint.asFrameworkPaint().apply {
+                            isAntiAlias = true
+                            color = NeuColors.Surface.toArgb()
+                            setShadowLayer(shadowBlur, shadowOffset, shadowOffset, NeuColors.DarkShadow.toArgb())
                         }
-                        canvas.drawCircle(center, knobRadius, darkPaint)
+                        canvas.drawCircle(center, knobRadius, darkShadowPaint)
                     }
                 } else {
                     drawCircle(
