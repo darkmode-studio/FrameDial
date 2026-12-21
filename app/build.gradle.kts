@@ -12,8 +12,8 @@ android {
         applicationId = "com.darkmodestudio.framedial"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "2.3.0"
+        versionCode = 9
+        versionName = "2.3.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

@@ -185,8 +185,10 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
     fun seekLive(newMs: Long, exact: Boolean) {
         val clamped = newMs.coerceIn(0L, meta.durationMs.coerceAtLeast(0L))
         currentMs = clamped
-        exoPlayer.setSeekParameters(if (exact) SeekParameters.EXACT else SeekParameters.CLOSEST_SYNC)
-        exoPlayer.seekTo(clamped)
+        runCatching {
+            exoPlayer.setSeekParameters(if (exact) SeekParameters.EXACT else SeekParameters.CLOSEST_SYNC)
+            exoPlayer.seekTo(clamped)
+        }
     }
 
     fun launchScan(
@@ -687,6 +689,10 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                                         seekLive(best.timestampMs, exact = true)
                                         Toast.makeText(context, "Stillness peak: F${best.frameIndex}", Toast.LENGTH_SHORT).show()
                                     }
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (t: Throwable) {
+                                    Toast.makeText(context, "Pinpoint error: ${t.localizedMessage ?: "Failed"}", Toast.LENGTH_SHORT).show()
                                 } finally {
                                     isRefiningLocal = false
                                 }
@@ -716,8 +722,10 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
         // Standard Slider or Trim Range Slider
         if (trimMode && meta.durationMs > 0L) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                val safeStart = trimStartMs.coerceIn(0L, meta.durationMs)
+                val safeEnd = trimEndMs.coerceIn(safeStart, meta.durationMs)
                 RangeSlider(
-                    value = trimStartMs.toFloat()..trimEndMs.coerceAtLeast(trimStartMs).toFloat(),
+                    value = safeStart.toFloat()..safeEnd.toFloat(),
                     onValueChange = { r ->
                         val newStart = r.start.roundToLong()
                         val newEnd = r.endInclusive.roundToLong()
@@ -822,6 +830,10 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                                                 }
                                                 if (saved != null) savedCount++
                                             }
+                                        } catch (ce: CancellationException) {
+                                            throw ce
+                                        } catch (t: Throwable) {
+                                            Toast.makeText(context, "Export error: ${t.localizedMessage ?: "Failed"}", Toast.LENGTH_SHORT).show()
                                         } finally {
                                             batchProgressText = null
                                             isExporting = false
@@ -906,9 +918,15 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                                 isExporting = true
                                 val saved = try {
                                     val bmp = scanner.extractProcessedFrame(uri, targetMs, brightness, contrast, crispStrength, saturation)
-                                    val out = bmp?.let { saveFrameToGallery(context, it, targetFrame, meta.dateTakenMs, exportFormat) }
-                                    bmp?.recycle()
-                                    out
+                                    try {
+                                        bmp?.let { saveFrameToGallery(context, it, targetFrame, meta.dateTakenMs, exportFormat) }
+                                    } finally {
+                                        bmp?.recycle()
+                                    }
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (_: Throwable) {
+                                    null
                                 } finally {
                                     isExporting = false
                                 }
@@ -947,9 +965,15 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                                 isExporting = true
                                 val saved = try {
                                     val bmp = scanner.extractProcessedFrame(uri, targetMs, brightness, contrast, crispStrength, saturation)
-                                    val out = bmp?.let { saveFrameToGallery(context, it, targetFrame, meta.dateTakenMs, exportFormat) }
-                                    bmp?.recycle()
-                                    out
+                                    try {
+                                        bmp?.let { saveFrameToGallery(context, it, targetFrame, meta.dateTakenMs, exportFormat) }
+                                    } finally {
+                                        bmp?.recycle()
+                                    }
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (_: Throwable) {
+                                    null
                                 } finally {
                                     isExporting = false
                                 }
@@ -969,7 +993,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                                             },
                                             "Upscale / Edit Still"
                                         )
-                                        context.startActivity(chooser)
+                                        runCatching { context.startActivity(chooser) }
                                     }
                                 } else {
                                     Toast.makeText(context, "Export failed", Toast.LENGTH_SHORT).show()
@@ -1001,9 +1025,15 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                                 isExporting = true
                                 val saved = try {
                                     val bmp = scanner.extractProcessedFrame(uri, targetMs, brightness, contrast, crispStrength, saturation)
-                                    val out = bmp?.let { saveFrameToGallery(context, it, targetFrame, meta.dateTakenMs, exportFormat) }
-                                    bmp?.recycle()
-                                    out
+                                    try {
+                                        bmp?.let { saveFrameToGallery(context, it, targetFrame, meta.dateTakenMs, exportFormat) }
+                                    } finally {
+                                        bmp?.recycle()
+                                    }
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (_: Throwable) {
+                                    null
                                 } finally {
                                     isExporting = false
                                 }
@@ -1023,7 +1053,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                                             },
                                             "Open in Subject Lift"
                                         )
-                                        context.startActivity(chooser)
+                                        runCatching { context.startActivity(chooser) }
                                     }
                                 } else {
                                     Toast.makeText(context, "Export failed", Toast.LENGTH_SHORT).show()
@@ -1050,9 +1080,15 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                                 isExporting = true
                                 val saved = try {
                                     val bmp = scanner.extractProcessedFrame(uri, targetMs, brightness, contrast, crispStrength, saturation)
-                                    val out = bmp?.let { saveFrameToGallery(context, it, targetFrame, meta.dateTakenMs, exportFormat) }
-                                    bmp?.recycle()
-                                    out
+                                    try {
+                                        bmp?.let { saveFrameToGallery(context, it, targetFrame, meta.dateTakenMs, exportFormat) }
+                                    } finally {
+                                        bmp?.recycle()
+                                    }
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (_: Throwable) {
+                                    null
                                 } finally {
                                     isExporting = false
                                 }
@@ -1062,7 +1098,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                                         putExtra(Intent.EXTRA_STREAM, saved)
                                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                     }
-                                    context.startActivity(Intent.createChooser(share, "Share Frame"))
+                                    runCatching { context.startActivity(Intent.createChooser(share, "Share Frame")) }
                                 } else {
                                     Toast.makeText(context, "Export failed", Toast.LENGTH_SHORT).show()
                                 }
