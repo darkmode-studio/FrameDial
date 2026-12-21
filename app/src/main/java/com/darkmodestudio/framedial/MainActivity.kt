@@ -90,6 +90,15 @@ data class PinnedFrame(val timestampMs: Long, val frameIndex: Int)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        val prefs = getSharedPreferences("framedial_crash", MODE_PRIVATE)
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val trace = android.util.Log.getStackTraceString(throwable).take(3500)
+                prefs.edit().putString("last_crash", "${throwable.javaClass.simpleName}: ${throwable.message}\n$trace").commit()
+            }
+            prevHandler?.uncaughtException(thread, throwable)
+        }
         super.onCreate(savedInstanceState)
         val sharedUri = if (intent?.action == Intent.ACTION_SEND && intent.type?.startsWith("video/") == true) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -100,9 +109,30 @@ class MainActivity : ComponentActivity() {
             }
         } else null
 
+        val lastCrash = prefs.getString("last_crash", null)
+        if (!lastCrash.isNullOrBlank()) {
+            prefs.edit().remove("last_crash").apply()
+        }
         setContent {
+            var crashText by remember { mutableStateOf(lastCrash) }
             MaterialTheme(colorScheme = lightColorScheme(background = NeuColors.Background)) {
                 FrameDialStudioScreen(initialUri = sharedUri)
+                if (!crashText.isNullOrBlank()) {
+                    AlertDialog(
+                        onDismissRequest = { crashText = null },
+                        title = { Text("Previous crash log") },
+                        text = {
+                            Text(
+                                text = crashText ?: "",
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { crashText = null }) { Text("Close") }
+                        }
+                    )
+                }
             }
         }
     }
@@ -148,7 +178,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
     var brightness by remember { mutableFloatStateOf(0f) }     // -0.25..+0.25
     var contrast by remember { mutableFloatStateOf(1f) }       // 0.75..1.45
     var saturation by remember { mutableFloatStateOf(1f) }     // 0.5..1.5
-    var crispStrength by remember { mutableFloatStateOf(0.5f) } // 0..1f
+    var crispStrength by remember { mutableFloatStateOf(0f) } // 0..1f
     var exportFormat by remember { mutableStateOf(ExportFormat.PNG) }
     var batchProgressText by remember { mutableStateOf<String?>(null) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -612,7 +642,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                                 brightness = 0f
                                 contrast = 1f
                                 saturation = 1f
-                                crispStrength = 0.5f
+                                crispStrength = 0f
                             }
                             .padding(horizontal = 8.dp, vertical = 4.dp)
                     )
