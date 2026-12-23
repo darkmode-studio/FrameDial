@@ -563,7 +563,7 @@ mod tests {
         let mut sharp = vec![0_i32; w * h];
         for y in 0..h {
             for x in 0..w {
-                let v = if (x + y) % 2 == 0 { 255 } else { 0 };
+                let v = if ((x / 2) + (y / 2)) % 2 == 0 { 255 } else { 0 };
                 sharp[y * w + x] = pack(v, v, v);
             }
         }
