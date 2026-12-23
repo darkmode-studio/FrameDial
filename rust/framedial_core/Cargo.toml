@@ -1,0 +1,20 @@
+[package]
+name = "framedial_core"
+version = "0.1.0"
+edition = "2021"
+description = "High-performance Rust native imaging and scoring core for FrameDial"
+
+[lib]
+name = "framedial_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+jni = "0.21"
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

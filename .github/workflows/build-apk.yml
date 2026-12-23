@@ -4,6 +4,8 @@ on:
   push:
     branches: [ main ]
     tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
 
 permissions:
@@ -26,6 +28,49 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.11.1
+
+      - name: Install Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust/framedial_core/target/
+          key: ${{ runner.os }}-cargo-framedial-${{ hashFiles('rust/framedial_core/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-framedial-
+
+      - name: Install cargo-ndk (prebuilt)
+        run: |
+          if ! command -v cargo-ndk >/dev/null 2>&1; then
+            curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+            cargo binstall --no-confirm cargo-ndk
+          fi
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path rust/framedial_core/Cargo.toml
+
+      - name: Build Rust native library (arm64-v8a)
+        run: |
+          NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [ -z "$NDK_HOME" ]; then
+            NDK_HOME=$(ls -d "$ANDROID_HOME/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -z "$NDK_HOME" ]; then
+            echo "Installing Android NDK via sdkmanager..."
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;26.3.11579264" >/dev/null
+            NDK_HOME="$ANDROID_HOME/ndk/26.3.11579264"
+          fi
+          echo "Using ANDROID_NDK_HOME=$NDK_HOME"
+          (cd rust/framedial_core && ANDROID_NDK_HOME="$NDK_HOME" cargo ndk -t arm64-v8a -o ../../app/src/main/jniLibs build --release)
+          ls -lh app/src/main/jniLibs/arm64-v8a/libframedial_core.so
 
       - name: Decode Release Keystore
         env:
