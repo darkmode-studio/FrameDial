@@ -69,7 +69,7 @@ jobs:
             NDK_HOME="$ANDROID_HOME/ndk/26.3.11579264"
           fi
           echo "Using ANDROID_NDK_HOME=$NDK_HOME"
-          ANDROID_NDK_HOME="$NDK_HOME" cargo ndk -t arm64-v8a -o app/src/main/jniLibs build --release --manifest-path rust/framedial_core/Cargo.toml
+          (cd rust/framedial_core && ANDROID_NDK_HOME="$NDK_HOME" cargo ndk -t arm64-v8a -o ../../app/src/main/jniLibs build --release)
           ls -lh app/src/main/jniLibs/arm64-v8a/libframedial_core.so
 
       - name: Decode Release Keystore
