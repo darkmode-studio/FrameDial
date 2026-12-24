@@ -77,13 +77,29 @@ jobs:
           (cd rust/framedial_core && ANDROID_NDK_HOME="$NDK_HOME" cargo ndk -t arm64-v8a -o ../../app/src/main/jniLibs build --release)
           ls -lh app/src/main/jniLibs/arm64-v8a/libframedial_core.so
 
-      - name: Decode Release Keystore
+      - name: Require permanent release signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          EXPECTED_CERT: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
+        shell: bash
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 --decode > app/release.jks
-          fi
+          set -euo pipefail
+          for value in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD EXPECTED_CERT; do
+            if [[ -z "${!value:-}" ]]; then
+              echo "::error::Missing required signing configuration: $value. No APK will be released."
+              exit 1
+            fi
+          done
+          expected="$(printf '%s' "$EXPECTED_CERT" | tr -d ': ' | tr '[:upper:]' '[:lower:]')"
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Invalid ANDROID_RELEASE_CERT_SHA256"; exit 1; }
+          umask 077
+          mkdir -p "$(dirname "app/release.jks")"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "app/release.jks"
+          actual="$(keytool -exportcert -keystore "app/release.jks" -alias "$KEY_ALIAS" -storepass:env KEYSTORE_PASSWORD | sha256sum | cut -d' ' -f1)"
+          [[ "$actual" == "$expected" ]] || { echo "::error::Keystore certificate does not match the pinned release certificate"; exit 1; }
 
       - name: Build Debug & Release arm64-v8a APKs
         env:
@@ -91,6 +107,25 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: gradle assembleDebug assembleRelease
+
+      - name: Verify only APKs signed by the pinned release certificate
+        env:
+          EXPECTED_CERT: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="$(printf '%s' "$EXPECTED_CERT" | tr -d ': ' | tr '[:upper:]' '[:lower:]')"
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+          signer="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)"
+          [[ -x "$signer" ]] || { echo "::error::apksigner unavailable"; exit 1; }
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/release/*.apk)
+          (( ${#apks[@]} > 0 )) || { echo "::error::No release APK"; exit 1; }
+          for apk in "${apks[@]}"; do
+            certs="$("$signer" verify --print-certs "$apk" | sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p' | tr '[:upper:]' '[:lower:]')"
+            [[ "$certs" == "$expected" ]] || { echo "::error::APK certificate mismatch: $(basename "$apk")"; exit 1; }
+            echo "Verified persistent release signature: $(basename "$apk")"
+          done
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
@@ -110,4 +145,3 @@ jobs:
         with:
           files: |
             app/build/outputs/apk/release/*.apk
-            app/build/outputs/apk/debug/*.apk
