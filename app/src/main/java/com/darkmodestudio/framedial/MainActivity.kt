@@ -25,7 +25,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -70,7 +73,10 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
+import com.darkmodestudio.framedial.engine.EnhanceParams
+import com.darkmodestudio.framedial.engine.FrameDialNative
 import com.darkmodestudio.framedial.engine.FrameSharpnessScanner
+import com.darkmodestudio.framedial.engine.LookPreset
 import com.darkmodestudio.framedial.engine.PeakFrame
 import com.darkmodestudio.framedial.engine.ScanMode
 import com.darkmodestudio.framedial.engine.VideoMeta
@@ -175,11 +181,51 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
 
     // Pre-export Tone & Crisp controls
     var showTonePanel by remember { mutableStateOf(false) }
-    var brightness by remember { mutableFloatStateOf(0f) }     // -0.25..+0.25
-    var contrast by remember { mutableFloatStateOf(1f) }       // 0.75..1.45
-    var saturation by remember { mutableFloatStateOf(1f) }     // 0.5..1.5
-    var crispStrength by remember { mutableFloatStateOf(0f) } // 0..1f
+    var brightness by remember { mutableFloatStateOf(0f) }     // -0.30..+0.30
+    var contrast by remember { mutableFloatStateOf(1f) }       // 0.65..1.55
+    var saturation by remember { mutableFloatStateOf(1f) }     // 0.0..1.75
+    var vibrance by remember { mutableFloatStateOf(0f) }       // -0.5..+0.8
+    var warmth by remember { mutableFloatStateOf(0f) }         // -0.4..+0.4
+    var shadows by remember { mutableFloatStateOf(0f) }        // -0.5..+0.8
+    var highlights by remember { mutableFloatStateOf(0f) }     // -0.8..+0.5
+    var denoise by remember { mutableFloatStateOf(0f) }        // 0..1f
+    var crispStrength by remember { mutableFloatStateOf(0f) }  // 0..1f
+    var activePreset by remember { mutableStateOf(LookPreset.ORIG) }
+    var compareOriginal by remember { mutableStateOf(false) }
+    var isAutoAnalyzing by remember { mutableStateOf(false) }
     var exportFormat by remember { mutableStateOf(ExportFormat.PNG) }
+    var exportScale by remember { mutableIntStateOf(0) }       // 0=Orig, 1080, 2160
+    var exportQuality by remember { mutableIntStateOf(95) }    // 85, 92, 98 for JPG/WebP
+    var scanDensity by remember { mutableIntStateOf(36) }      // 24, 36, 60
+    var maxPeaks by remember { mutableIntStateOf(8) }          // 4, 8, 12, 16
+    var uniquePeaksOnly by remember { mutableStateOf(true) }
+    var exposureAware by remember { mutableStateOf(true) }
+
+    fun currentEnhanceParams(): EnhanceParams = EnhanceParams(
+        brightness = brightness,
+        contrast = contrast,
+        saturation = saturation,
+        vibrance = vibrance,
+        warmth = warmth,
+        shadows = shadows,
+        highlights = highlights,
+        denoise = denoise,
+        crisp = crispStrength
+    )
+
+    fun applyParams(p: EnhanceParams, preset: LookPreset = LookPreset.ORIG) {
+        brightness = p.brightness
+        contrast = p.contrast
+        saturation = p.saturation
+        vibrance = p.vibrance
+        warmth = p.warmth
+        shadows = p.shadows
+        highlights = p.highlights
+        denoise = p.denoise
+        crispStrength = p.crisp
+        activePreset = preset
+        compareOriginal = false
+    }
     var batchProgressText by remember { mutableStateOf<String?>(null) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
@@ -241,7 +287,10 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                     mode = targetMode,
                     rangeStartMs = startMs,
                     rangeEndMs = endMs,
-                    maxSamples = maxSamples
+                    maxSamples = if (maxSamples == 36) scanDensity else maxSamples,
+                    maxPeaks = maxPeaks,
+                    uniquePeaksOnly = uniquePeaksOnly,
+                    exposureAware = exposureAware
                 ) { p ->
                     if (scanGeneration == gen) scanProgress = p
                 }
@@ -273,6 +322,7 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
             videoUri = uri
             pinnedQueue = emptyList()
             previewBitmap = null
+            scanner.clearPreviewCache()
             zoomScale = 1f; panX = 0f; panY = 0f
         }
     }
@@ -347,16 +397,18 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
         previewBitmap = null
     }
 
-    val hasActiveToneOrCrisp = abs(brightness) > 0.01f || abs(contrast - 1f) > 0.01f || abs(saturation - 1f) > 0.01f || crispStrength > 0.05f
-    LaunchedEffect(videoUri, currentMs, brightness, contrast, saturation, crispStrength) {
+    val enhanceParams = currentEnhanceParams()
+    val hasActiveToneOrCrisp = !enhanceParams.isNeutral
+    LaunchedEffect(videoUri, currentMs, enhanceParams, compareOriginal) {
         val uri = videoUri
-        if (uri == null || !hasActiveToneOrCrisp) {
+        if (uri == null || !hasActiveToneOrCrisp || compareOriginal) {
             previewBitmap = null
             return@LaunchedEffect
         }
-        delay(90L)
+        // Cached preview means Rust re-renders in milliseconds without re-decoding video
+        delay(25L)
         val processed = runCatching {
-            scanner.extractPreviewProcessedFrame(uri, currentMs, brightness, contrast, crispStrength, saturation)
+            scanner.extractProPreviewFrame(uri, currentMs, enhanceParams)
         }.getOrNull()
         if (processed != null) {
             previewBitmap = processed
@@ -562,90 +614,258 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
             }
         }
 
-        // Collapsible Tone & Crisp Panel
+        // Collapsible Rust Pro Enhance, Scan & Export Options Panel
         AnimatedVisibility(visible = showTonePanel) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(max = 260.dp)
                     .padding(top = 8.dp)
                     .neumorphic(cornerRadius = 16.dp, elevation = 4.dp)
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 12.dp, vertical = 8.dp)
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Bright", color = NeuColors.TextMuted, fontSize = 11.sp, modifier = Modifier.width(52.dp))
-                    Slider(
-                        value = brightness,
-                        onValueChange = { brightness = it },
-                        valueRange = -0.25f..0.25f,
-                        modifier = Modifier.weight(1f).height(28.dp)
-                    )
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Contrast", color = NeuColors.TextMuted, fontSize = 11.sp, modifier = Modifier.width(52.dp))
-                    Slider(
-                        value = contrast,
-                        onValueChange = { contrast = it },
-                        valueRange = 0.75f..1.45f,
-                        modifier = Modifier.weight(1f).height(28.dp)
-                    )
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Sat", color = NeuColors.TextMuted, fontSize = 11.sp, modifier = Modifier.width(52.dp))
-                    Slider(
-                        value = saturation,
-                        onValueChange = { saturation = it },
-                        valueRange = 0.5f..1.5f,
-                        modifier = Modifier.weight(1f).height(28.dp)
-                    )
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Crisp", color = NeuColors.AccentBlue, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(52.dp))
-                    Slider(
-                        value = crispStrength,
-                        onValueChange = { crispStrength = it },
-                        valueRange = 0f..1f,
-                        modifier = Modifier.weight(1f).height(28.dp)
-                    )
-                }
-                Spacer(Modifier.height(4.dp))
+                // Header: Rust engine pill + Auto + Before/After Compare + Reset
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(NeuColors.TrackInset)
+                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = if (FrameDialNative.loaded) "Rust v0.2" else "Kotlin",
+                            color = if (FrameDialNative.loaded) NeuColors.AccentBlue else NeuColors.TextMuted,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (isAutoAnalyzing) NeuColors.AccentBlue.copy(alpha = 0.5f) else NeuColors.AccentBlue)
+                            .clickable(enabled = videoUri != null && !isAutoAnalyzing) {
+                                val uri = videoUri ?: return@clickable
+                                scope.launch {
+                                    isAutoAnalyzing = true
+                                    try {
+                                        val auto = scanner.analyzeAutoEnhance(uri, currentMs)
+                                        if (auto != null) {
+                                            applyParams(auto, LookPreset.ORIG)
+                                            Toast.makeText(context, "Rust Auto-Enhance applied", Toast.LENGTH_SHORT).show()
+                                        }
+                                    } finally {
+                                        isAutoAnalyzing = false
+                                    }
+                                }
+                            }
+                            .padding(horizontal = 9.dp, vertical = 3.dp)
+                    ) {
+                        Text(if (isAutoAnalyzing) "..." else "Auto", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (compareOriginal) NeuColors.AccentAmber else NeuColors.TrackInset)
+                            .clickable(enabled = hasActiveToneOrCrisp) { compareOriginal = !compareOriginal }
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = if (compareOriginal) "Orig" else "Compare",
+                            color = if (compareOriginal) Color.White else NeuColors.TextMuted,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Text(
+                        text = "Reset",
+                        color = NeuColors.AccentAmber,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { applyParams(EnhanceParams(), LookPreset.ORIG) }
+                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                    )
+                }
+
+                Spacer(Modifier.height(6.dp))
+
+                // Look presets row
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    LookPreset.entries.forEach { preset ->
+                        val active = activePreset == preset && enhanceParams == preset.params
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (active) NeuColors.AccentBlue else NeuColors.TrackInset)
+                                .clickable { applyParams(preset.params, preset) }
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = preset.label,
+                                color = if (active) Color.White else NeuColors.TextMuted,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(4.dp))
+
+                @Composable
+                fun tuneSlider(label: String, value: Float, range: ClosedFloatingPointRange<Float>, accent: Boolean = false, onChange: (Float) -> Unit) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            label,
+                            color = if (accent) NeuColors.AccentBlue else NeuColors.TextMuted,
+                            fontSize = 10.sp,
+                            fontWeight = if (accent) FontWeight.SemiBold else FontWeight.Normal,
+                            modifier = Modifier.width(56.dp)
+                        )
+                        Slider(
+                            value = value,
+                            onValueChange = { onChange(it); compareOriginal = false },
+                            valueRange = range,
+                            modifier = Modifier.weight(1f).height(24.dp)
+                        )
+                    }
+                }
+
+                tuneSlider("Bright", brightness, -0.30f..0.30f) { brightness = it }
+                tuneSlider("Contrast", contrast, 0.65f..1.55f) { contrast = it }
+                tuneSlider("Shadows", shadows, -0.50f..0.80f) { shadows = it }
+                tuneSlider("Highlts", highlights, -0.80f..0.50f) { highlights = it }
+                tuneSlider("Warmth", warmth, -0.40f..0.40f) { warmth = it }
+                tuneSlider("Sat", saturation, 0.0f..1.75f) { saturation = it }
+                tuneSlider("Vibrance", vibrance, -0.50f..0.80f) { vibrance = it }
+                tuneSlider("Denoise", denoise, 0f..1f, accent = true) { denoise = it }
+                tuneSlider("Crisp", crispStrength, 0f..1f, accent = true) { crispStrength = it }
+
+                Spacer(Modifier.height(5.dp))
+
+                // Scan options row (density, peak count, dHash unique, exposure-aware)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Scan", color = NeuColors.TextMuted, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                    listOf(24 to "Fast", 36 to "Std", 60 to "Deep").forEach { (n, lbl) ->
+                        val active = scanDensity == n
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (active) NeuColors.AccentBlue else NeuColors.TrackInset)
+                                .clickable { scanDensity = n }
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text(lbl, color = if (active) Color.White else NeuColors.TextMuted, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    listOf(4, 8, 12, 16).forEach { p ->
+                        val active = maxPeaks == p
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (active) NeuColors.AccentBlue else NeuColors.TrackInset)
+                                .clickable { maxPeaks = p }
+                                .padding(horizontal = 7.dp, vertical = 3.dp)
+                        ) {
+                            Text("${p}p", color = if (active) Color.White else NeuColors.TextMuted, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (uniquePeaksOnly) NeuColors.AccentAmber else NeuColors.TrackInset)
+                            .clickable { uniquePeaksOnly = !uniquePeaksOnly }
+                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                    ) {
+                        Text("Unique", color = if (uniquePeaksOnly) Color.White else NeuColors.TextMuted, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (exposureAware) NeuColors.AccentAmber else NeuColors.TrackInset)
+                            .clickable { exposureAware = !exposureAware }
+                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                    ) {
+                        Text("Expo", color = if (exposureAware) Color.White else NeuColors.TextMuted, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    if (videoUri != null && meta.durationMs > 0L) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(NeuColors.AccentBlue)
+                                .clickable {
+                                    val uri = videoUri ?: return@clickable
+                                    val s = if (trimMode) trimStartMs else 0L
+                                    val e = if (trimMode) trimEndMs else meta.durationMs
+                                    launchScan(uri, meta, scanMode, s, e, maxSamples = scanDensity)
+                                }
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text("Rescan", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(5.dp))
+
+                // Export options row (format, scale, quality)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     ExportFormat.entries.forEach { fmt ->
                         val active = exportFormat == fmt
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(RoundedCornerShape(9.dp))
                                 .background(if (active) NeuColors.AccentBlue else NeuColors.TrackInset)
                                 .clickable { exportFormat = fmt }
-                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                                .padding(horizontal = 9.dp, vertical = 3.dp)
                         ) {
-                            Text(
-                                text = fmt.label,
-                                color = if (active) Color.White else NeuColors.TextMuted,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                            Text(fmt.label, color = if (active) Color.White else NeuColors.TextMuted, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        text = "Reset",
-                        color = NeuColors.AccentAmber,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable {
-                                brightness = 0f
-                                contrast = 1f
-                                saturation = 1f
-                                crispStrength = 0f
+                    listOf(0 to "Orig", 1080 to "1080p", 2160 to "4K").forEach { (sz, lbl) ->
+                        val active = exportScale == sz
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (active) NeuColors.AccentAmber else NeuColors.TrackInset)
+                                .clickable { exportScale = sz }
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text(lbl, color = if (active) Color.White else NeuColors.TextMuted, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    if (exportFormat != ExportFormat.PNG) {
+                        listOf(85, 92, 98).forEach { q ->
+                            val active = exportQuality == q
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(if (active) NeuColors.AccentBlue else NeuColors.TrackInset)
+                                    .clickable { exportQuality = q }
+                                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                            ) {
+                                Text("Q$q", color = if (active) Color.White else NeuColors.TextMuted, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
                             }
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
+                        }
+                    }
                 }
             }
         }
@@ -843,18 +1063,16 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                                         isExporting = true
                                         var savedCount = 0
                                         try {
-                                            scanner.extractProcessedFramesBatch(
+                                            scanner.extractProProcessedFramesBatch(
                                                 uri = uri,
                                                 timestampsMs = batch.map { it.timestampMs },
-                                                brightness = brightness,
-                                                contrast = contrast,
-                                                crispAmount = crispStrength,
-                                                saturation = saturation
+                                                params = currentEnhanceParams(),
+                                                maxLongSide = exportScale
                                             ) { idx, bmp ->
                                                 batchProgressText = "${idx + 1}/${batch.size}"
                                                 val pf = batch[idx]
                                                 val saved = try {
-                                                    saveFrameToGallery(context, bmp, pf.frameIndex, meta.dateTakenMs, exportFormat)
+                                                    saveFrameToGallery(context, bmp, pf.frameIndex, meta.dateTakenMs, exportFormat, exportQuality)
                                                 } finally {
                                                     bmp.recycle()
                                                 }
@@ -947,9 +1165,9 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                             scope.launch {
                                 isExporting = true
                                 val saved = try {
-                                    val bmp = scanner.extractProcessedFrame(uri, targetMs, brightness, contrast, crispStrength, saturation)
+                                    val bmp = scanner.extractProProcessedFrame(uri, targetMs, currentEnhanceParams(), exportScale)
                                     try {
-                                        bmp?.let { saveFrameToGallery(context, it, targetFrame, meta.dateTakenMs, exportFormat) }
+                                        bmp?.let { saveFrameToGallery(context, it, targetFrame, meta.dateTakenMs, exportFormat, exportQuality) }
                                     } finally {
                                         bmp?.recycle()
                                     }
@@ -994,9 +1212,9 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                             scope.launch {
                                 isExporting = true
                                 val saved = try {
-                                    val bmp = scanner.extractProcessedFrame(uri, targetMs, brightness, contrast, crispStrength, saturation)
+                                    val bmp = scanner.extractProProcessedFrame(uri, targetMs, currentEnhanceParams(), exportScale)
                                     try {
-                                        bmp?.let { saveFrameToGallery(context, it, targetFrame, meta.dateTakenMs, exportFormat) }
+                                        bmp?.let { saveFrameToGallery(context, it, targetFrame, meta.dateTakenMs, exportFormat, exportQuality) }
                                     } finally {
                                         bmp?.recycle()
                                     }
@@ -1054,9 +1272,9 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                             scope.launch {
                                 isExporting = true
                                 val saved = try {
-                                    val bmp = scanner.extractProcessedFrame(uri, targetMs, brightness, contrast, crispStrength, saturation)
+                                    val bmp = scanner.extractProProcessedFrame(uri, targetMs, currentEnhanceParams(), exportScale)
                                     try {
-                                        bmp?.let { saveFrameToGallery(context, it, targetFrame, meta.dateTakenMs, exportFormat) }
+                                        bmp?.let { saveFrameToGallery(context, it, targetFrame, meta.dateTakenMs, exportFormat, exportQuality) }
                                     } finally {
                                         bmp?.recycle()
                                     }
@@ -1109,9 +1327,9 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                             scope.launch {
                                 isExporting = true
                                 val saved = try {
-                                    val bmp = scanner.extractProcessedFrame(uri, targetMs, brightness, contrast, crispStrength, saturation)
+                                    val bmp = scanner.extractProProcessedFrame(uri, targetMs, currentEnhanceParams(), exportScale)
                                     try {
-                                        bmp?.let { saveFrameToGallery(context, it, targetFrame, meta.dateTakenMs, exportFormat) }
+                                        bmp?.let { saveFrameToGallery(context, it, targetFrame, meta.dateTakenMs, exportFormat, exportQuality) }
                                     } finally {
                                         bmp?.recycle()
                                     }
@@ -1159,7 +1377,8 @@ private suspend fun saveFrameToGallery(
     bitmap: Bitmap,
     frameIndex: Int,
     dateTakenMs: Long?,
-    format: ExportFormat = ExportFormat.PNG
+    format: ExportFormat = ExportFormat.PNG,
+    qualityOverride: Int? = null
 ): Uri? = withContext(Dispatchers.IO) {
     val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
     val values = ContentValues().apply {
@@ -1187,7 +1406,7 @@ private suspend fun saveFrameToGallery(
     }
     val ok = runCatching {
         resolver.openOutputStream(uri)?.use { out ->
-            bitmap.compress(compressFmt, format.quality, out)
+            bitmap.compress(compressFmt, if (format == ExportFormat.PNG) 100 else (qualityOverride ?: format.quality).coerceIn(50, 100), out)
         } == true
     }.getOrDefault(false)
 
