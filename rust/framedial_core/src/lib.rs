@@ -490,7 +490,7 @@ pub extern "system" fn Java_com_darkmodestudio_framedial_engine_FrameDialNative_
     scores: JDoubleArray<'local>,
     min_gap_ms: jlong,
     max_peaks: jint,
-) -> JIntArray<'local> {
+) -> jintArray {
     let empty = || env.new_int_array(0).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut());
     if max_peaks <= 0 {
         return empty();
@@ -514,7 +514,7 @@ pub extern "system" fn Java_com_darkmodestudio_framedial_engine_FrameDialNative_
     match env.new_int_array(selected.len() as i32) {
         Ok(arr) => {
             let _ = env.set_int_array_region(&arr, 0, &selected);
-            arr
+            arr.into_raw()
         }
         Err(_) => empty(),
     }
