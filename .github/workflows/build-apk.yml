@@ -57,6 +57,11 @@ jobs:
       - name: Run Rust unit tests
         run: cargo test --manifest-path rust/framedial_core/Cargo.toml
 
+      - name: Verify Rust memory safety with Miri
+        run: |
+          rustup toolchain install nightly --component miri
+          MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test --manifest-path rust/framedial_core/Cargo.toml --lib -- frame_view_and_tone_lut_match_reference
+
       - name: Build Rust native library (arm64-v8a)
         run: |
           NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"

@@ -25,6 +25,67 @@ fn clamp_u8(v: i32) -> i32 {
     }
 }
 
+/// Zero-copy lifetime-bounded view over an incoming ARGB_8888 pixel buffer.
+/// Proves at compile time that pixel reads never outlive the borrowed slice.
+#[derive(Clone, Copy)]
+pub struct FrameView<'a> {
+    pub pixels: &'a [i32],
+    pub width: usize,
+    pub height: usize,
+}
+
+impl<'a> FrameView<'a> {
+    #[inline]
+    pub fn new(pixels: &'a [i32], width: usize, height: usize) -> Option<Self> {
+        let expected = width.checked_mul(height)?;
+        if width == 0 || height == 0 || pixels.len() < expected {
+            return None;
+        }
+        Some(Self {
+            pixels: &pixels[..expected],
+            width,
+            height,
+        })
+    }
+
+    #[inline]
+    pub fn row(&self, y: usize) -> &'a [i32] {
+        let start = y * self.width;
+        &self.pixels[start..start + self.width]
+    }
+}
+
+/// Compile-time identity LUT generated via `const fn` with zero startup overhead.
+pub const IDENTITY_LUT_F32: [f32; 256] = {
+    let mut lut = [0.0_f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = i as f32;
+        i += 1;
+    }
+    lut
+};
+
+/// 256-entry precomputed brightness + contrast table (eliminates per-pixel float math).
+pub struct ToneLut {
+    pub table: [f32; 256],
+}
+
+impl ToneLut {
+    #[inline]
+    pub fn from_tone(brightness: f32, contrast: f32) -> Self {
+        let translate = (-0.5_f32 * contrast + 0.5_f32 + brightness) * 255.0_f32;
+        let mut table = [0.0_f32; 256];
+        let mut i = 0;
+        while i < 256 {
+            table[i] = contrast * IDENTITY_LUT_F32[i] + translate;
+            i += 1;
+        }
+        Self { table }
+    }
+}
+
+
 pub fn tenengrad_score(
     pixels: &[i32],
     width: usize,
@@ -138,11 +199,11 @@ pub fn process_tone_and_crisp_impl(
     crisp_amount: f32,
     saturation: f32,
 ) -> Vec<i32> {
-    let expected = width.saturating_mul(height);
-    if width == 0 || height == 0 || pixels.len() < expected {
+    let Some(view) = FrameView::new(pixels, width, height) else {
         return pixels.to_vec();
-    }
-    let src = &pixels[..expected];
+    };
+    let expected = view.pixels.len();
+    let src = view.pixels;
 
     let has_tone = (brightness).abs() > 0.01
         || (contrast - 1.0).abs() > 0.01
@@ -157,7 +218,7 @@ pub fn process_tone_and_crisp_impl(
     // Matches Android: satCm.setSaturation(sat); satCm.postConcat(toneCm);
     // Applying tone first: c' = contrast * c + translate
     // Then saturation: out_c = (invSat * luma_coeff) dot c' + sat * c'
-    let translate = (-0.5_f32 * contrast + 0.5_f32 + brightness) * 255.0_f32;
+    let tone_lut = ToneLut::from_tone(brightness, contrast);
     let sat = saturation;
     let inv_sat = 1.0_f32 - sat;
     // Android ColorMatrix uses Rec. 709 luminance weights for setSaturation
@@ -167,13 +228,9 @@ pub fn process_tone_and_crisp_impl(
 
     let apply_tone = |px: i32| -> i32 {
         let a = (px >> 24) & 0xFF;
-        let r0 = ((px >> 16) & 0xFF) as f32;
-        let g0 = ((px >> 8) & 0xFF) as f32;
-        let b0 = (px & 0xFF) as f32;
-
-        let rt = contrast * r0 + translate;
-        let gt = contrast * g0 + translate;
-        let bt = contrast * b0 + translate;
+        let rt = tone_lut.table[((px >> 16) & 0xFF) as usize];
+        let gt = tone_lut.table[((px >> 8) & 0xFF) as usize];
+        let bt = tone_lut.table[(px & 0xFF) as usize];
 
         let (ro, go, bo) = if (sat - 1.0).abs() > 0.01 {
             let l = rw * rt + gw * gt + bw * bt;
@@ -578,11 +635,11 @@ pub fn process_pro_enhance_impl(
     denoise: f32,
     crisp_amount: f32,
 ) -> Vec<i32> {
-    let expected = width.saturating_mul(height);
-    if width == 0 || height == 0 || pixels.len() < expected {
+    let Some(view) = FrameView::new(pixels, width, height) else {
         return pixels.to_vec();
-    }
-    let src = &pixels[..expected];
+    };
+    let expected = view.pixels.len();
+    let src = view.pixels;
 
     let has_brightness = brightness.abs() > 0.005;
     let has_contrast = (contrast - 1.0).abs() > 0.005;
@@ -672,7 +729,7 @@ pub fn process_pro_enhance_impl(
     let tone_src: &[i32] = if has_denoise { &denoised } else { src };
 
     // Step 2: fused tone, shadow/highlight recovery, warmth, saturation & vibrance
-    let translate = (-0.5_f32 * contrast + 0.5_f32 + brightness) * 255.0_f32;
+    let tone_lut = ToneLut::from_tone(brightness, contrast);
     let warmth_r = 1.0_f32 + warmth * 0.22_f32;
     let warmth_g = 1.0_f32 + warmth * 0.03_f32;
     let warmth_b = 1.0_f32 - warmth * 0.24_f32;
@@ -683,9 +740,9 @@ pub fn process_pro_enhance_impl(
 
     let apply_point = |px: i32| -> i32 {
         let a = (px >> 24) & 0xFF;
-        let mut r = contrast * (((px >> 16) & 0xFF) as f32) + translate;
-        let mut g = contrast * (((px >> 8) & 0xFF) as f32) + translate;
-        let mut b = contrast * ((px & 0xFF) as f32) + translate;
+        let mut r = tone_lut.table[((px >> 16) & 0xFF) as usize];
+        let mut g = tone_lut.table[((px >> 8) & 0xFF) as usize];
+        let mut b = tone_lut.table[(px & 0xFF) as usize];
 
         if has_sh || has_hl {
             let l_raw = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
@@ -1210,5 +1267,17 @@ mod tests {
         let dh = [0_i64, 0_i64, -1_i64, 1_i64];
         let picked = select_unique_peaks_impl(&ts, &sc, &dh, 500, 6, 4);
         assert_eq!(picked, vec![0, 2], "expected only visually distinct frames 0 and 2, got {:?}", picked);
+    }
+
+    #[test]
+    fn frame_view_and_tone_lut_match_reference() {
+        let data = vec![pack(64, 128, 220); 4 * 4];
+        let view = FrameView::new(&data, 4, 4).expect("valid frame view");
+        assert_eq!(view.row(2).len(), 4);
+        assert!(FrameView::new(&data, 8, 8).is_none());
+
+        let lut = ToneLut::from_tone(0.1, 1.2);
+        let translate = (-0.5_f32 * 1.2 + 0.5_f32 + 0.1) * 255.0_f32;
+        assert!((lut.table[128] - (1.2 * 128.0 + translate)).abs() < 1e-4);
     }
 }
