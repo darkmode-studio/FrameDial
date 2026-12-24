@@ -15,4 +15,7 @@
 -dontwarn kotlinx.coroutines.**
 
 # App models
--keep class com.darkmodestudio.framedial.engine.** { *; }
+-keep class com.darkmodestudio.framedial.engine.FrameDialNative { *; }
+-keepclasseswithmembernames class * {
+    native <methods>;
+}

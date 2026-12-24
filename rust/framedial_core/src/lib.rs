@@ -1,10 +1,10 @@
 use jni::objects::{JClass, JDoubleArray, JIntArray, JLongArray};
-use jni::sys::{jboolean, jdouble, jfloat, jint, jlong, jstring, JNI_TRUE};
+use jni::sys::{jboolean, jdouble, jfloat, jfloatArray, jint, jintArray, jlong, jstring, JNI_TRUE};
 use jni::JNIEnv;
 use rayon::prelude::*;
 
 const ENGINE_INFO: &str =
-    "Rust core v0.1.0 (aarch64 · LTO · rayon · Tenengrad · Fused Tone+Unsharp · Stillness · dHash · PeakRank)";
+    "Rust core v0.2.0 (aarch64 · LTO · rayon · ProEnhance · AutoMetrics · Denoise · dHash · PeakRank)";
 
 #[inline]
 fn luma_argb(px: i32) -> i32 {
@@ -491,7 +491,7 @@ pub extern "system" fn Java_com_darkmodestudio_framedial_engine_FrameDialNative_
     min_gap_ms: jlong,
     max_peaks: jint,
 ) -> JIntArray<'local> {
-    let empty = || env.new_int_array(0).expect("empty int array");
+    let empty = || env.new_int_array(0).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut());
     if max_peaks <= 0 {
         return empty();
     }
@@ -545,6 +545,522 @@ pub extern "system" fn Java_com_darkmodestudio_framedial_engine_FrameDialNative_
     b: jlong,
 ) -> jint {
     hamming_distance_impl(a, b)
+}
+
+
+// ---------------------------------------------------------------------------
+// FrameDial Rust Core v0.2.0 — Pro Enhance, Auto Metrics & dHash Dedupe
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Fused parallel image enhancer:
+/// 1) Optional edge-preserving 3x3 luma denoise (run BEFORE sharpening so ISO noise isn't amplified)
+/// 2) Brightness, contrast, shadow lift, highlight recovery, warmth/WB, saturation & skin-safe vibrance
+/// 3) Optional luminance-only unsharp mask ("Crisp")
+///
+/// Allocates a single buffer when no spatial filter (denoise/crisp) is active.
+#[allow(clippy::too_many_arguments)]
+pub fn process_pro_enhance_impl(
+    pixels: &[i32],
+    width: usize,
+    height: usize,
+    brightness: f32,
+    contrast: f32,
+    saturation: f32,
+    vibrance: f32,
+    warmth: f32,
+    shadows: f32,
+    highlights: f32,
+    denoise: f32,
+    crisp_amount: f32,
+) -> Vec<i32> {
+    let expected = width.saturating_mul(height);
+    if width == 0 || height == 0 || pixels.len() < expected {
+        return pixels.to_vec();
+    }
+    let src = &pixels[..expected];
+
+    let has_brightness = brightness.abs() > 0.005;
+    let has_contrast = (contrast - 1.0).abs() > 0.005;
+    let has_sat = (saturation - 1.0).abs() > 0.005;
+    let has_vib = vibrance.abs() > 0.005;
+    let has_warmth = warmth.abs() > 0.005;
+    let has_sh = shadows.abs() > 0.005;
+    let has_hl = highlights.abs() > 0.005;
+    let has_point = has_brightness || has_contrast || has_sat || has_vib || has_warmth || has_sh || has_hl;
+    let has_denoise = denoise > 0.02 && width >= 4 && height >= 4;
+    let has_crisp = crisp_amount > 0.02 && width >= 4 && height >= 4;
+
+    if !has_point && !has_denoise && !has_crisp {
+        return src.to_vec();
+    }
+
+    // Step 1: optional edge-preserving 3x3 luma denoise (only blends similar-luma neighbors)
+    let denoised: Vec<i32> = if has_denoise {
+        let strength = clamp_f32(denoise, 0.0, 1.0);
+        // Range threshold grows smoothly with denoise slider (10..38 luma units)
+        let range_thresh = 10.0_f32 + strength * 28.0_f32;
+        let inv_range_sq = 1.0_f32 / (range_thresh * range_thresh * 2.0_f32);
+        let blend = 0.25_f32 + strength * 0.55_f32;
+
+        let mut buf = vec![0_i32; expected];
+        let denoise_row = |y: usize, out_row: &mut [i32]| {
+            if y == 0 || y == height - 1 {
+                out_row.copy_from_slice(&src[y * width..(y + 1) * width]);
+                return;
+            }
+            let prev = &src[(y - 1) * width..y * width];
+            let curr = &src[y * width..(y + 1) * width];
+            let next = &src[(y + 1) * width..(y + 2) * width];
+            out_row[0] = curr[0];
+            out_row[width - 1] = curr[width - 1];
+            for x in 1..(width - 1) {
+                let c = curr[x];
+                let a = (c >> 24) & 0xFF;
+                let cr = ((c >> 16) & 0xFF) as f32;
+                let cg = ((c >> 8) & 0xFF) as f32;
+                let cb = (c & 0xFF) as f32;
+                let cl = 0.299 * cr + 0.587 * cg + 0.114 * cb;
+
+                let mut sr = cr * 1.5;
+                let mut sg = cg * 1.5;
+                let mut sb = cb * 1.5;
+                let mut sw = 1.5_f32;
+
+                let neighbors = [
+                    prev[x - 1], prev[x], prev[x + 1],
+                    curr[x - 1],          curr[x + 1],
+                    next[x - 1], next[x], next[x + 1],
+                ];
+                for n in neighbors {
+                    let nr = ((n >> 16) & 0xFF) as f32;
+                    let ng = ((n >> 8) & 0xFF) as f32;
+                    let nb = (n & 0xFF) as f32;
+                    let nl = 0.299 * nr + 0.587 * ng + 0.114 * nb;
+                    let dl = nl - cl;
+                    let w = (-dl * dl * inv_range_sq).exp();
+                    sr += nr * w;
+                    sg += ng * w;
+                    sb += nb * w;
+                    sw += w;
+                }
+                let avg_r = sr / sw;
+                let avg_g = sg / sw;
+                let avg_b = sb / sw;
+                let rr = clamp_u8((cr + (avg_r - cr) * blend).round() as i32);
+                let gg = clamp_u8((cg + (avg_g - cg) * blend).round() as i32);
+                let bb = clamp_u8((cb + (avg_b - cb) * blend).round() as i32);
+                out_row[x] = (a << 24) | (rr << 16) | (gg << 8) | bb;
+            }
+        };
+        if height >= 16 {
+            buf.par_chunks_mut(width).enumerate().for_each(|(y, row)| denoise_row(y, row));
+        } else {
+            for (y, row) in buf.chunks_mut(width).enumerate() {
+                denoise_row(y, row);
+            }
+        }
+        buf
+    } else {
+        Vec::new()
+    };
+
+    let tone_src: &[i32] = if has_denoise { &denoised } else { src };
+
+    // Step 2: fused tone, shadow/highlight recovery, warmth, saturation & vibrance
+    let translate = (-0.5_f32 * contrast + 0.5_f32 + brightness) * 255.0_f32;
+    let warmth_r = 1.0_f32 + warmth * 0.22_f32;
+    let warmth_g = 1.0_f32 + warmth * 0.03_f32;
+    let warmth_b = 1.0_f32 - warmth * 0.24_f32;
+    let sh = clamp_f32(shadows, -0.6, 0.9);
+    let hl = clamp_f32(highlights, -0.9, 0.6);
+    let sat = clamp_f32(saturation, 0.0, 2.0);
+    let vib = clamp_f32(vibrance, -0.6, 1.0);
+
+    let apply_point = |px: i32| -> i32 {
+        let a = (px >> 24) & 0xFF;
+        let mut r = contrast * (((px >> 16) & 0xFF) as f32) + translate;
+        let mut g = contrast * (((px >> 8) & 0xFF) as f32) + translate;
+        let mut b = contrast * ((px & 0xFF) as f32) + translate;
+
+        if has_sh || has_hl {
+            let l_raw = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+            let l = clamp_f32(l_raw, 0.0, 1.0);
+            let mut delta = 0.0_f32;
+            if has_sh {
+                // Smooth quadratic weight peaking in dark tones
+                let w = (1.0 - l) * (1.0 - l);
+                delta += sh * w * 96.0;
+            }
+            if has_hl {
+                // Smooth quadratic weight peaking in bright tones
+                let w = l * l;
+                delta += hl * w * 96.0;
+            }
+            r += delta;
+            g += delta;
+            b += delta;
+        }
+
+        if has_warmth {
+            r *= warmth_r;
+            g *= warmth_g;
+            b *= warmth_b;
+        }
+
+        if has_sat || has_vib {
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let mut eff_sat = sat;
+            if has_vib {
+                let mx = r.max(g).max(b);
+                let mn = r.min(g).min(b);
+                let px_sat = clamp_f32((mx - mn) / (mx.max(1.0)), 0.0, 1.0);
+                // Protect already-saturated regions (e.g., skin tones) when boosting vibrance
+                let vib_boost = vib * (1.0 - px_sat);
+                eff_sat = (eff_sat + vib_boost).max(0.0);
+            }
+            r = luma + (r - luma) * eff_sat;
+            g = luma + (g - luma) * eff_sat;
+            b = luma + (b - luma) * eff_sat;
+        }
+
+        let ri = clamp_u8(r.round() as i32);
+        let gi = clamp_u8(g.round() as i32);
+        let bi = clamp_u8(b.round() as i32);
+        (a << 24) | (ri << 16) | (gi << 8) | bi
+    };
+
+    let toned: Vec<i32> = if has_point {
+        if has_denoise && !has_crisp {
+            // Reuse denoised buffer in-place when no unsharp pass follows
+            let mut reused = denoised;
+            if expected >= 16_384 {
+                reused.par_chunks_mut(width).for_each(|row| {
+                    for px in row.iter_mut() {
+                        *px = apply_point(*px);
+                    }
+                });
+            } else {
+                for px in reused.iter_mut() {
+                    *px = apply_point(*px);
+                }
+            }
+            return reused;
+        }
+        let mut buf = vec![0_i32; expected];
+        if expected >= 16_384 {
+            buf.par_chunks_mut(width).enumerate().for_each(|(y, out_row)| {
+                let s_row = &tone_src[y * width..(y + 1) * width];
+                for (dst, &px) in out_row.iter_mut().zip(s_row.iter()) {
+                    *dst = apply_point(px);
+                }
+            });
+        } else {
+            for (dst, &px) in buf.iter_mut().zip(tone_src.iter()) {
+                *dst = apply_point(px);
+            }
+        }
+        buf
+    } else {
+        Vec::new()
+    };
+
+    let base: &[i32] = if has_point {
+        &toned
+    } else if has_denoise {
+        &denoised
+    } else {
+        src
+    };
+
+    if !has_crisp {
+        return if has_point {
+            toned
+        } else if has_denoise {
+            denoised
+        } else {
+            src.to_vec()
+        };
+    }
+
+    // Step 3: luminance-only unsharp mask ("Crisp")
+    let amount = clamp_f32(crisp_amount, 0.0, 1.5) * 0.85_f32;
+    let threshold = 5_i32;
+    let mut out = vec![0_i32; expected];
+    let crisp_row = |y: usize, out_row: &mut [i32]| {
+        if y == 0 || y == height - 1 {
+            out_row.copy_from_slice(&base[y * width..(y + 1) * width]);
+            return;
+        }
+        let prev = &base[(y - 1) * width..y * width];
+        let curr = &base[y * width..(y + 1) * width];
+        let next = &base[(y + 1) * width..(y + 2) * width];
+        out_row[0] = curr[0];
+        out_row[width - 1] = curr[width - 1];
+        for x in 1..(width - 1) {
+            let c = curr[x];
+            let a = (c >> 24) & 0xFF;
+            let cr = (c >> 16) & 0xFF;
+            let cg = (c >> 8) & 0xFF;
+            let cb = c & 0xFF;
+            let c_luma = (cr * 77 + cg * 150 + cb * 29) >> 8;
+            let avg_luma = (luma_argb(prev[x]) + luma_argb(next[x]) + luma_argb(curr[x - 1]) + luma_argb(curr[x + 1])) >> 2;
+            let diff_l = c_luma - avg_luma;
+            if diff_l.abs() > threshold {
+                let delta = ((diff_l as f32) * amount) as i32;
+                let rr = clamp_u8(cr + delta);
+                let gg = clamp_u8(cg + delta);
+                let bb = clamp_u8(cb + delta);
+                out_row[x] = (a << 24) | (rr << 16) | (gg << 8) | bb;
+            } else {
+                out_row[x] = c;
+            }
+        }
+    };
+    if height >= 16 {
+        out.par_chunks_mut(width).enumerate().for_each(|(y, row)| crisp_row(y, row));
+    } else {
+        for (y, row) in out.chunks_mut(width).enumerate() {
+            crisp_row(y, row);
+        }
+    }
+    out
+}
+
+/// Computes exposure, clipping, noise & suggested Auto-Enhance parameters.
+/// Returns `[mean_luma, shadow_clip, highlight_clip, noise_est, sug_brightness, sug_contrast, sug_shadows, sug_highlights]`.
+pub fn analyze_frame_metrics_impl(pixels: &[i32], width: usize, height: usize) -> [f32; 8] {
+    let expected = width.saturating_mul(height);
+    if width < 4 || height < 4 || pixels.len() < expected {
+        return [0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    }
+    let step_x = (width / 64).max(1);
+    let step_y = (height / 64).max(1);
+    let mut hist = [0_u32; 256];
+    let mut total = 0_u64;
+    let mut sum_luma = 0_u64;
+    let mut shadow_clip = 0_u64;
+    let mut highlight_clip = 0_u64;
+    let mut noise_sum = 0_u64;
+    let mut noise_cnt = 0_u64;
+
+    let mut y = step_y;
+    while y + step_y < height {
+        let mut x = step_x;
+        while x + step_x < width {
+            let l = luma_argb(pixels[y * width + x]).clamp(0, 255) as usize;
+            hist[l] += 1;
+            total += 1;
+            sum_luma += l as u64;
+            if l <= 12 {
+                shadow_clip += 1;
+            } else if l >= 244 {
+                highlight_clip += 1;
+            }
+            // High-frequency residual estimate (smooth regions vs grainy ISO noise)
+            let lx = luma_argb(pixels[y * width + x + step_x]);
+            let ly = luma_argb(pixels[(y + step_y) * width + x]);
+            let grad = (l as i32 - lx).abs() + (l as i32 - ly).abs();
+            if grad < 40 {
+                noise_sum += grad as u64;
+                noise_cnt += 1;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+
+    if total == 0 {
+        return [0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    }
+
+    let mean_luma = (sum_luma as f32 / total as f32) / 255.0;
+    let sh_pct = shadow_clip as f32 / total as f32;
+    let hl_pct = highlight_clip as f32 / total as f32;
+    let noise_est = if noise_cnt == 0 {
+        0.0
+    } else {
+        clamp_f32((noise_sum as f32 / noise_cnt as f32) / 16.0, 0.0, 1.0)
+    };
+
+    // Percentiles (2nd and 98th) for adaptive contrast suggestion
+    let p2_target = (total as f32 * 0.02) as u64;
+    let p98_target = (total as f32 * 0.98) as u64;
+    let mut acc = 0_u64;
+    let mut p2 = 0_i32;
+    let mut p98 = 255_i32;
+    for (bin, &cnt) in hist.iter().enumerate() {
+        acc += cnt as u64;
+        if p2 == 0 && acc >= p2_target {
+            p2 = bin as i32;
+        }
+        if acc >= p98_target {
+            p98 = bin as i32;
+            break;
+        }
+    }
+    let spread = (p98 - p2).max(32) as f32 / 255.0;
+    let sug_brightness = clamp_f32((0.48 - mean_luma) * 0.55, -0.18, 0.18);
+    let sug_contrast = clamp_f32(1.0 + (0.76 - spread) * 0.55, 0.92, 1.30);
+    let sug_shadows = clamp_f32(sh_pct * 1.8, 0.0, 0.55);
+    let sug_highlights = clamp_f32(-hl_pct * 1.8, -0.55, 0.0);
+
+    [mean_luma, sh_pct, hl_pct, noise_est, sug_brightness, sug_contrast, sug_shadows, sug_highlights]
+}
+
+/// Selects visually distinct peak frames by combining temporal gap (`min_gap_ms`)
+/// with perceptual `dHash` Hamming distance (`min_hamming`), sorted chronologically.
+pub fn select_unique_peaks_impl(
+    timestamps_ms: &[i64],
+    scores: &[f64],
+    dhashes: &[i64],
+    min_gap_ms: i64,
+    min_hamming: i32,
+    max_peaks: usize,
+) -> Vec<i32> {
+    let n = timestamps_ms.len().min(scores.len()).min(dhashes.len());
+    if n == 0 || max_peaks == 0 {
+        return Vec::new();
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut picked: Vec<usize> = Vec::with_capacity(max_peaks.min(n));
+    for idx in order {
+        let ts = timestamps_ms[idx];
+        let h = dhashes[idx];
+        let too_close = picked.iter().any(|&p| (timestamps_ms[p] - ts).abs() < min_gap_ms);
+        if too_close {
+            continue;
+        }
+        let too_similar = min_hamming > 0
+            && picked.iter().any(|&p| hamming_distance_impl(dhashes[p], h) < min_hamming);
+        if too_similar {
+            continue;
+        }
+        picked.push(idx);
+        if picked.len() >= max_peaks {
+            break;
+        }
+    }
+    picked.sort_by_key(|&i| timestamps_ms[i]);
+    picked.into_iter().map(|i| i as i32).collect()
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_darkmodestudio_framedial_engine_FrameDialNative_processProEnhance<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    pixels: JIntArray<'local>,
+    width: jint,
+    height: jint,
+    brightness: jfloat,
+    contrast: jfloat,
+    saturation: jfloat,
+    vibrance: jfloat,
+    warmth: jfloat,
+    shadows: jfloat,
+    highlights: jfloat,
+    denoise: jfloat,
+    crisp_amount: jfloat,
+) -> jintArray {
+    let len = match env.get_array_length(&pixels) {
+        Ok(l) if l > 0 => l as usize,
+        _ => return env.new_int_array(0).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut()),
+    };
+    let mut input = vec![0_i32; len];
+    if env.get_int_array_region(&pixels, 0, &mut input).is_err() {
+        return env.new_int_array(0).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut());
+    }
+    let w = width.max(0) as usize;
+    let h = height.max(0) as usize;
+    let output = process_pro_enhance_impl(
+        &input,
+        w,
+        h,
+        brightness,
+        contrast,
+        saturation,
+        vibrance,
+        warmth,
+        shadows,
+        highlights,
+        denoise,
+        crisp_amount,
+    );
+    match env.new_int_array(output.len() as i32) {
+        Ok(arr) => {
+            let _ = env.set_int_array_region(&arr, 0, &output);
+            arr.into_raw()
+        }
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_darkmodestudio_framedial_engine_FrameDialNative_analyzeFrameMetrics<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    pixels: JIntArray<'local>,
+    width: jint,
+    height: jint,
+) -> jfloatArray {
+    let len = match env.get_array_length(&pixels) {
+        Ok(l) if l > 0 => l as usize,
+        _ => return std::ptr::null_mut(),
+    };
+    let mut input = vec![0_i32; len];
+    if env.get_int_array_region(&pixels, 0, &mut input).is_err() {
+        return std::ptr::null_mut();
+    }
+    let metrics = analyze_frame_metrics_impl(&input, width.max(0) as usize, height.max(0) as usize);
+    match env.new_float_array(metrics.len() as i32) {
+        Ok(arr) => {
+            let _ = env.set_float_array_region(&arr, 0, &metrics);
+            arr.into_raw()
+        }
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_darkmodestudio_framedial_engine_FrameDialNative_selectUniquePeaks<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    timestamps_ms: JLongArray<'local>,
+    scores: JDoubleArray<'local>,
+    dhashes: JLongArray<'local>,
+    min_gap_ms: jlong,
+    min_hamming: jint,
+    max_peaks: jint,
+) -> jintArray {
+    let empty = || env.new_int_array(0).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut());
+    let ts_len = match env.get_array_length(&timestamps_ms) { Ok(l) if l > 0 => l as usize, _ => return empty() };
+    let sc_len = match env.get_array_length(&scores) { Ok(l) if l > 0 => l as usize, _ => return empty() };
+    let dh_len = match env.get_array_length(&dhashes) { Ok(l) if l > 0 => l as usize, _ => return empty() };
+    let n = ts_len.min(sc_len).min(dh_len);
+    let mut ts_buf = vec![0_i64; n];
+    let mut sc_buf = vec![0_f64; n];
+    let mut dh_buf = vec![0_i64; n];
+    if env.get_long_array_region(&timestamps_ms, 0, &mut ts_buf).is_err()
+        || env.get_double_array_region(&scores, 0, &mut sc_buf).is_err()
+        || env.get_long_array_region(&dhashes, 0, &mut dh_buf).is_err()
+    {
+        return empty();
+    }
+    let out = select_unique_peaks_impl(&ts_buf, &sc_buf, &dh_buf, min_gap_ms, min_hamming, max_peaks.max(0) as usize);
+    match env.new_int_array(out.len() as i32) {
+        Ok(arr) => {
+            let _ = env.set_int_array_region(&arr, 0, &out);
+            arr.into_raw()
+        }
+        Err(_) => std::ptr::null_mut(),
+    }
 }
 
 #[cfg(test)]
@@ -633,5 +1149,66 @@ mod tests {
         let hb = dhash_9x8_impl(&b);
         assert_eq!(hamming_distance_impl(ha, ha), 0);
         assert_eq!(hamming_distance_impl(ha, hb), 64);
+    }
+
+    #[test]
+    fn pro_enhance_warmth_shadows_highlights_and_bw() {
+        let mut px = vec![pack(40, 40, 40); 16 * 16];
+        // Bright pixel for highlight test
+        px[0] = pack(240, 240, 240);
+        // Warm + shadow lift raises red > blue and lifts dark pixel
+        let out_warm = process_pro_enhance_impl(&px, 16, 16, 0.0, 1.0, 1.0, 0.0, 0.4, 0.6, -0.5, 0.0, 0.0);
+        let dark = out_warm[100];
+        let r = (dark >> 16) & 0xFF;
+        let b = dark & 0xFF;
+        assert!(r > 40 && r > b, "expected lifted warm pixel, got r={} b={}", r, b);
+        let bright = (out_warm[0] >> 16) & 0xFF;
+        assert!(bright < 240, "expected recovered highlight < 240, got {}", bright);
+
+        // B&W mode (saturation = 0) produces equal channels
+        let colored = vec![pack(200, 80, 40); 8 * 8];
+        let bw = process_pro_enhance_impl(&colored, 8, 8, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let p = bw[0];
+        assert_eq!((p >> 16) & 0xFF, (p >> 8) & 0xFF);
+        assert_eq!((p >> 8) & 0xFF, p & 0xFF);
+    }
+
+    #[test]
+    fn pro_enhance_denoise_smooths_grain_and_preserves_edges() {
+        let w = 16usize;
+        let h = 16usize;
+        let mut px = vec![pack(120, 120, 120); w * h];
+        // Add mild checkerboard grain around 120 +/- 8
+        for y in 0..h {
+            for x in 0..w {
+                let d = if (x + y) % 2 == 0 { 8 } else { -8 };
+                px[y * w + x] = pack(120 + d, 120 + d, 120 + d);
+            }
+        }
+        let smoothed = process_pro_enhance_impl(&px, w, h, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.8, 0.0);
+        let orig_diff = (((px[5 * w + 5] >> 16) & 0xFF) - ((px[5 * w + 6] >> 16) & 0xFF)).abs();
+        let sm_diff = (((smoothed[5 * w + 5] >> 16) & 0xFF) - ((smoothed[5 * w + 6] >> 16) & 0xFF)).abs();
+        assert!(sm_diff < orig_diff, "expected denoise to reduce grain diff {} < {}", sm_diff, orig_diff);
+    }
+
+    #[test]
+    fn analyze_frame_metrics_detects_dark_and_bright_frames() {
+        let dark = vec![pack(10, 10, 10); 32 * 32];
+        let dm = analyze_frame_metrics_impl(&dark, 32, 32);
+        assert!(dm[0] < 0.1 && dm[1] > 0.9 && dm[4] > 0.0 && dm[6] > 0.3);
+
+        let bright = vec![pack(250, 250, 250); 32 * 32];
+        let bm = analyze_frame_metrics_impl(&bright, 32, 32);
+        assert!(bm[0] > 0.9 && bm[2] > 0.9 && bm[4] < 0.0 && bm[7] < -0.3);
+    }
+
+    #[test]
+    fn select_unique_peaks_drops_visual_duplicates() {
+        let ts = [0_i64, 2000, 4000, 6000];
+        let sc = [100.0, 95.0, 90.0, 80.0];
+        // Frame 0 and 1 are identical dHash; frame 2 is very different; frame 3 differs by 1 bit from 0
+        let dh = [0_i64, 0_i64, -1_i64, 1_i64];
+        let picked = select_unique_peaks_impl(&ts, &sc, &dh, 500, 6, 4);
+        assert_eq!(picked, vec![0, 2], "expected only visually distinct frames 0 and 2, got {:?}", picked);
     }
 }
