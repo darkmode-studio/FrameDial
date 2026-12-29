@@ -1,0 +1,41 @@
+name: Verify Android preview
+on:
+  push:
+    branches: [codex/verified-apk-preview-01]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - name: Build preview and run unit tests
+        run: gradle :app:assembleDebug :app:testDebugUnitTest
+      - name: Verify manifest and signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          mkdir -p preview
+          for apk in app/build/outputs/apk/debug/*.apk; do
+            "$tools/apksigner" verify "$apk"
+            "$tools/aapt" dump badging "$apk" > preview/$(basename "$apk").txt
+            grep '^package:' preview/$(basename "$apk").txt
+            cp "$apk" "preview/${GITHUB_REPOSITORY#*/}-$(basename "$apk")"
+          done
+          cd preview
+          sha256sum *.apk > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-preview
+          path: preview/
+          if-no-files-found: error
