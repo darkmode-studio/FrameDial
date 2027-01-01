@@ -4,7 +4,7 @@ use jni::JNIEnv;
 use rayon::prelude::*;
 
 const ENGINE_INFO: &str =
-    "Rust core v0.2.0 (aarch64 · LTO · rayon · ProEnhance · AutoMetrics · Denoise · dHash · PeakRank)";
+    "Rust core v0.2.1 (aarch64 · LTO · rayon · ProEnhance · AutoMetrics · Denoise · dHash · PeakRank)";
 
 #[inline]
 fn luma_argb(px: i32) -> i32 {
@@ -95,7 +95,7 @@ pub fn tenengrad_score(
     box_right: i32,
     box_bottom: i32,
 ) -> f64 {
-    if width < 8 || height < 8 || pixels.len() < width * height {
+    if width < 8 || height < 8 || width > i32::MAX as usize || height > i32::MAX as usize || FrameView::new(pixels, width, height).is_none() {
         return 0.0;
     }
 
@@ -113,11 +113,14 @@ pub fn tenengrad_score(
         return 0.0;
     }
 
-    let ys: Vec<usize> = ((top + step)..(bottom - step)).step_by(step).collect();
+    let row_start = top + step;
+    let row_end = bottom - step;
+    let row_count = row_end.saturating_sub(row_start).div_ceil(step);
     let xs_start = left + step;
     let xs_end = right - step;
 
-    let row_eval = |&y: &usize| -> (f64, u64) {
+    let row_eval = |index: usize| -> (f64, u64) {
+        let y = row_start + index * step;
         let row_u = (y - step) * width;
         let row_m = y * width;
         let row_d = (y + step) * width;
@@ -143,12 +146,12 @@ pub fn tenengrad_score(
         (sum_sq, count)
     };
 
-    let (total_sq, total_count) = if ys.len() >= 16 {
-        ys.par_iter()
+    let (total_sq, total_count) = if row_count >= 16 {
+        (0..row_count).into_par_iter()
             .map(row_eval)
             .reduce(|| (0.0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
     } else {
-        ys.iter()
+        (0..row_count)
             .map(row_eval)
             .fold((0.0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
     };
@@ -161,7 +164,7 @@ pub fn tenengrad_score(
 }
 
 pub fn mean_motion_diff(a: &[i32], b: &[i32], width: usize, height: usize) -> f32 {
-    if width == 0 || height == 0 || a.len() < width * height || b.len() < width * height {
+    if FrameView::new(a, width, height).is_none() || FrameView::new(b, width, height).is_none() {
         return 0.0;
     }
     let step_x = (width / 24).max(1);
@@ -370,7 +373,7 @@ pub fn select_peaks_impl(
         let ts = timestamps_ms[idx];
         let too_close = picked
             .iter()
-            .any(|&p| (timestamps_ms[p] - ts).abs() < min_gap_ms);
+            .any(|&p| timestamps_ms[p].abs_diff(ts) < min_gap_ms.max(0) as u64);
         if !too_close {
             picked.push(idx);
             if picked.len() >= max_peaks {
@@ -408,6 +411,13 @@ pub fn hamming_distance_impl(a: i64, b: i64) -> i32 {
     ((a as u64) ^ (b as u64)).count_ones() as i32
 }
 
+/// Validate JNI image geometry before any native allocation or array copy.
+fn image_len(width: jint, height: jint, array_len: usize) -> Option<usize> {
+    if width <= 0 || height <= 0 { return None; }
+    let len = (width as usize).checked_mul(height as usize)?;
+    (len <= array_len).then_some(len)
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_darkmodestudio_framedial_engine_FrameDialNative_engineInfo(
     env: JNIEnv,
@@ -437,6 +447,7 @@ pub extern "system" fn Java_com_darkmodestudio_framedial_engine_FrameDialNative_
         Ok(l) if l > 0 => l as usize,
         _ => return 0.0,
     };
+    let Some(len) = image_len(width, height, len) else { return 0.0; };
     let mut buf = vec![0_i32; len];
     if env.get_int_array_region(&pixels, 0, &mut buf).is_err() {
         return 0.0;
@@ -464,8 +475,9 @@ pub extern "system" fn Java_com_darkmodestudio_framedial_engine_FrameDialNative_
         Ok(l) if l > 0 => l as usize,
         _ => return 0.0,
     };
-    let mut ba = vec![0_i32; la];
-    let mut bb = vec![0_i32; lb];
+    let Some(len) = image_len(width, height, la.min(lb)) else { return 0.0; };
+    let mut ba = vec![0_i32; len];
+    let mut bb = vec![0_i32; len];
     if env.get_int_array_region(&a, 0, &mut ba).is_err()
         || env.get_int_array_region(&b, 0, &mut bb).is_err()
     {
@@ -493,6 +505,7 @@ pub extern "system" fn Java_com_darkmodestudio_framedial_engine_FrameDialNative_
         Ok(l) if l > 0 => l as usize,
         _ => return pixels,
     };
+    let Some(len) = image_len(width, height, len) else { return pixels; };
     let mut buf = vec![0_i32; len];
     if env.get_int_array_region(&pixels, 0, &mut buf).is_err() {
         return pixels;
@@ -584,7 +597,7 @@ pub extern "system" fn Java_com_darkmodestudio_framedial_engine_FrameDialNative_
     pixels: JIntArray,
 ) -> jlong {
     let len = match env.get_array_length(&pixels) {
-        Ok(l) if l >= 72 => l as usize,
+        Ok(l) if l >= 72 => 72,
         _ => return 0,
     };
     let mut buf = vec![0_i32; len];
@@ -891,8 +904,7 @@ pub fn process_pro_enhance_impl(
 /// Computes exposure, clipping, noise & suggested Auto-Enhance parameters.
 /// Returns `[mean_luma, shadow_clip, highlight_clip, noise_est, sug_brightness, sug_contrast, sug_shadows, sug_highlights]`.
 pub fn analyze_frame_metrics_impl(pixels: &[i32], width: usize, height: usize) -> [f32; 8] {
-    let expected = width.saturating_mul(height);
-    if width < 4 || height < 4 || pixels.len() < expected {
+    if width < 4 || height < 4 || FrameView::new(pixels, width, height).is_none() {
         return [0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     }
     let step_x = (width / 64).max(1);
@@ -945,22 +957,22 @@ pub fn analyze_frame_metrics_impl(pixels: &[i32], width: usize, height: usize) -
     };
 
     // Percentiles (2nd and 98th) for adaptive contrast suggestion
-    let p2_target = (total as f32 * 0.02) as u64;
-    let p98_target = (total as f32 * 0.98) as u64;
+    let p2_target = (total * 2).div_ceil(100);
+    let p98_target = (total * 98).div_ceil(100);
     let mut acc = 0_u64;
-    let mut p2 = 0_i32;
+    let mut p2 = None;
     let mut p98 = 255_i32;
     for (bin, &cnt) in hist.iter().enumerate() {
         acc += cnt as u64;
-        if p2 == 0 && acc >= p2_target {
-            p2 = bin as i32;
+        if p2.is_none() && acc >= p2_target {
+            p2 = Some(bin as i32);
         }
         if acc >= p98_target {
             p98 = bin as i32;
             break;
         }
     }
-    let spread = (p98 - p2).max(32) as f32 / 255.0;
+    let spread = (p98 - p2.unwrap_or(0)).max(32) as f32 / 255.0;
     let sug_brightness = clamp_f32((0.48 - mean_luma) * 0.55, -0.18, 0.18);
     let sug_contrast = clamp_f32(1.0 + (0.76 - spread) * 0.55, 0.92, 1.30);
     let sug_shadows = clamp_f32(sh_pct * 1.8, 0.0, 0.55);
@@ -990,7 +1002,7 @@ pub fn select_unique_peaks_impl(
     for idx in order {
         let ts = timestamps_ms[idx];
         let h = dhashes[idx];
-        let too_close = picked.iter().any(|&p| (timestamps_ms[p] - ts).abs() < min_gap_ms);
+        let too_close = picked.iter().any(|&p| timestamps_ms[p].abs_diff(ts) < min_gap_ms.max(0) as u64);
         if too_close {
             continue;
         }
@@ -1030,9 +1042,10 @@ pub extern "system" fn Java_com_darkmodestudio_framedial_engine_FrameDialNative_
         Ok(l) if l > 0 => l as usize,
         _ => return env.new_int_array(0).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut()),
     };
+    let Some(len) = image_len(width, height, len) else { return pixels.into_raw(); };
     let mut input = vec![0_i32; len];
     if env.get_int_array_region(&pixels, 0, &mut input).is_err() {
-        return env.new_int_array(0).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut());
+        return pixels.into_raw();
     }
     let w = width.max(0) as usize;
     let h = height.max(0) as usize;
@@ -1071,6 +1084,7 @@ pub extern "system" fn Java_com_darkmodestudio_framedial_engine_FrameDialNative_
         Ok(l) if l > 0 => l as usize,
         _ => return std::ptr::null_mut(),
     };
+    let Some(len) = image_len(width, height, len) else { return std::ptr::null_mut(); };
     let mut input = vec![0_i32; len];
     if env.get_int_array_region(&pixels, 0, &mut input).is_err() {
         return std::ptr::null_mut();
@@ -1267,6 +1281,48 @@ mod tests {
         let dh = [0_i64, 0_i64, -1_i64, 1_i64];
         let picked = select_unique_peaks_impl(&ts, &sc, &dh, 500, 6, 4);
         assert_eq!(picked, vec![0, 2], "expected only visually distinct frames 0 and 2, got {:?}", picked);
+    }
+
+    #[test]
+    fn rejects_invalid_geometry_before_native_copy() {
+        assert_eq!(image_len(4, 5, 25), Some(20));
+        assert_eq!(image_len(4, 5, 19), None);
+        assert_eq!(image_len(-1, 5, 25), None);
+        assert_eq!(image_len(i32::MAX, i32::MAX, 72), None);
+        assert_eq!(tenengrad_score(&[], usize::MAX, 8, 0, 0, 8, 8), 0.0);
+        assert_eq!(mean_motion_diff(&[], &[], usize::MAX, 8), 0.0);
+    }
+
+    #[test]
+    fn black_percentile_is_not_overwritten() {
+        let mut img = vec![pack(0, 0, 0); 32 * 32];
+        for row in img.chunks_mut(32) {
+            for px in &mut row[4..] { *px = pack(240, 240, 240); }
+        }
+        let metrics = analyze_frame_metrics_impl(&img, 32, 32);
+        assert!(metrics[5] < 1.0, "wide dynamic range should not boost contrast: {:?}", metrics);
+    }
+
+    #[test]
+    fn tenengrad_matches_scalar_reference_across_rois() {
+        let (w, h) = (207usize, 143usize);
+        let pixels: Vec<i32> = (0..w*h).map(|i| pack((i*13%256) as i32,(i*19%256) as i32,(i*31%256) as i32)).collect();
+        for (left,top,right,bottom) in [(2,2,205,141),(10,20,40,55),(15,10,180,130),(2,2,4,4)] {
+            let step = (((right-left).min(bottom-top) / 90).max(1)) as usize;
+            let mut sum = 0_u64;
+            let mut count = 0_u64;
+            let get = |x:usize,y:usize| luma_argb(pixels[y*w+x]);
+            for y in (top as usize + step..bottom as usize-step).step_by(step) {
+                for x in (left as usize+step..right as usize-step).step_by(step) {
+                    let gx = -get(x-step,y-step)+get(x+step,y-step)-2*get(x-step,y)+2*get(x+step,y)-get(x-step,y+step)+get(x+step,y+step);
+                    let gy = -get(x-step,y-step)-2*get(x,y-step)-get(x+step,y-step)+get(x-step,y+step)+2*get(x,y+step)+get(x+step,y+step);
+                    sum += (gx*gx+gy*gy) as u64;
+                    count += 1;
+                }
+            }
+            let expected = if count == 0 { 0.0 } else { sum as f64/count as f64 };
+            assert_eq!(tenengrad_score(&pixels,w,h,left,top,right,bottom),expected);
+        }
     }
 
     #[test]

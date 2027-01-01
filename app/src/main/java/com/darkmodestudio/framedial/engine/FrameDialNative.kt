@@ -119,7 +119,7 @@ object FrameDialNative {
         left: Int, top: Int, right: Int, bottom: Int
     ): Double {
         if (loaded) return computeTenengrad(pixels, width, height, left, top, right, bottom)
-        if (width < 8 || height < 8 || pixels.size < width * height) return 0.0
+        if (width < 8 || height < 8 || pixels.size.toLong() < width.toLong() * height) return 0.0
         val l = left.coerceIn(2, width - 5)
         val t = top.coerceIn(2, height - 5)
         val r = right.coerceIn(l + 2, width - 2)
@@ -151,7 +151,7 @@ object FrameDialNative {
 
     fun computeMeanMotionDiffSafe(a: IntArray, b: IntArray, width: Int, height: Int): Float {
         if (loaded) return computeMeanMotionDiff(a, b, width, height)
-        if (width <= 0 || height <= 0 || a.size < width * height || b.size < width * height) return 0f
+        if (width <= 0 || height <= 0 || a.size.toLong() < width.toLong() * height || b.size.toLong() < width.toLong() * height) return 0f
         val stepX = max(1, width / 24)
         val stepY = max(1, height / 24)
         var sum = 0L
@@ -190,14 +190,14 @@ object FrameDialNative {
                     params.brightness, params.contrast, params.saturation,
                     params.vibrance, params.warmth, params.shadows,
                     params.highlights, params.denoise, params.crisp
-                )
+                ).takeIf { it.size == pixels.size } ?: pixels
             }.getOrDefault(pixels)
         }
         return pixels
     }
 
     fun analyzeFrameMetricsSafe(pixels: IntArray, width: Int, height: Int): FrameMetrics? {
-        if (width < 4 || height < 4 || pixels.size < width * height) return null
+        if (width < 4 || height < 4 || pixels.size.toLong() < width.toLong() * height) return null
         if (loaded) {
             val arr = runCatching { analyzeFrameMetrics(pixels, width, height) }.getOrNull()
             if (arr != null && arr.size >= 8) {
@@ -212,7 +212,7 @@ object FrameDialNative {
     }
 
     fun computeDHash9x8FromFrame(pixels: IntArray, width: Int, height: Int): Long {
-        if (width < 9 || height < 8 || pixels.size < width * height) return 0L
+        if (width < 9 || height < 8 || pixels.size.toLong() < width.toLong() * height) return 0L
         val sample = IntArray(72)
         for (sy in 0 until 8) {
             val y = ((sy + 0.5f) * height / 8f).toInt().coerceIn(0, height - 1)
@@ -224,7 +224,7 @@ object FrameDialNative {
         return if (loaded) runCatching { dHashFrom9x8(sample) }.getOrDefault(0L) else dHash9x8Jvm(sample)
     }
 
-    private fun dHash9x8Jvm(pixels: IntArray): Long {
+    internal fun dHash9x8Jvm(pixels: IntArray): Long {
         var h = 0L
         var bit = 0
         for (y in 0 until 8) {
@@ -232,7 +232,7 @@ object FrameDialNative {
                 val p1 = pixels[y * 9 + x]; val p2 = pixels[y * 9 + x + 1]
                 val l1 = (77 * ((p1 shr 16) and 0xFF) + 150 * ((p1 shr 8) and 0xFF) + 29 * (p1 and 0xFF)) shr 8
                 val l2 = (77 * ((p2 shr 16) and 0xFF) + 150 * ((p2 shr 8) and 0xFF) + 29 * (p2 and 0xFF)) shr 8
-                if (l1 < l2) h = h or (1L shl bit)
+                if (l1 > l2) h = h or (1L shl bit)
                 bit++
             }
         }
@@ -255,6 +255,7 @@ object FrameDialNative {
         timestampsMs: LongArray, scores: DoubleArray, minGapMs: Long, maxPeaks: Int
     ): IntArray {
         if (loaded) return selectPeaks(timestampsMs, scores, minGapMs, maxPeaks)
+        if (maxPeaks <= 0) return IntArray(0)
         val n = min(timestampsMs.size, scores.size)
         val order = (0 until n).sortedByDescending { scores[it] }
         val picked = mutableListOf<Int>()
@@ -277,6 +278,7 @@ object FrameDialNative {
                 selectUniquePeaks(timestampsMs, scores, dhashes, minGapMs, minHamming, maxPeaks)
             }.getOrElse { selectPeaksSafe(timestampsMs, scores, minGapMs, maxPeaks) }
         }
+        if (maxPeaks <= 0) return IntArray(0)
         val n = min(timestampsMs.size, min(scores.size, dhashes.size))
         val order = (0 until n).sortedByDescending { scores[it] }
         val picked = mutableListOf<Int>()

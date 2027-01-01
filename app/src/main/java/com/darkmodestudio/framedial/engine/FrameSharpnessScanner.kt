@@ -132,10 +132,8 @@ class FrameSharpnessScanner(private val context: Context) {
         }.getOrNull()
     }
 
-    private var cachedPreviewKey: Pair<String, Long>? = null
-    private var cachedPreviewPixels: IntArray? = null
-    private var cachedPreviewW: Int = 0
-    private var cachedPreviewH: Int = 0
+    private data class PreviewFrame(val key: Pair<String, Long>, val pixels: IntArray, val width: Int, val height: Int)
+    @Volatile private var cachedPreview: PreviewFrame? = null
 
     suspend fun scanQuickPeaks(
         uri: Uri,
@@ -394,9 +392,9 @@ class FrameSharpnessScanner(private val context: Context) {
 
     suspend fun analyzeAutoEnhance(uri: Uri, timestampMs: Long): EnhanceParams? = withContext(Dispatchers.Default) {
         val key = uri.toString() to timestampMs
-        val cachedPx = cachedPreviewPixels
-        val metrics = if (cachedPreviewKey == key && cachedPx != null && cachedPreviewW > 0 && cachedPreviewH > 0) {
-            FrameDialNative.analyzeFrameMetricsSafe(cachedPx, cachedPreviewW, cachedPreviewH)
+        val cached = cachedPreview
+        val metrics = if (cached != null && cached.key == key) {
+            FrameDialNative.analyzeFrameMetricsSafe(cached.pixels, cached.width, cached.height)
         } else {
             val raw = extractFrame(uri, timestampMs, maxHeight = 480) ?: return@withContext null
             try {
@@ -427,25 +425,23 @@ class FrameSharpnessScanner(private val context: Context) {
         params: EnhanceParams
     ): Bitmap? = withContext(Dispatchers.Default) {
         val key = uri.toString() to timestampMs
-        var px = cachedPreviewPixels
-        var w = cachedPreviewW
-        var h = cachedPreviewH
-        if (cachedPreviewKey != key || px == null || w <= 0 || h <= 0) {
+        val frame = cachedPreview?.takeIf { it.key == key } ?: run {
             val raw = extractFrame(uri, timestampMs, maxHeight = 720) ?: return@withContext null
             try {
-                w = raw.width
-                h = raw.height
-                px = IntArray(w * h)
-                raw.getPixels(px, 0, w, 0, 0, w, h)
-                cachedPreviewKey = key
-                cachedPreviewW = w
-                cachedPreviewH = h
-                cachedPreviewPixels = px
+                val width = raw.width
+                val height = raw.height
+                val pixels = IntArray(width * height)
+                raw.getPixels(pixels, 0, width, 0, 0, width, height)
+                coroutineContext.ensureActive()
+                PreviewFrame(key, pixels, width, height).also { cachedPreview = it }
             } finally {
                 runCatching { raw.recycle() }
             }
         }
-        val outPixels = FrameDialNative.processProEnhanceSafe(px, w, h, params)
+        val w = frame.width
+        val h = frame.height
+        val outPixels = FrameDialNative.processProEnhanceSafe(frame.pixels, w, h, params)
+        coroutineContext.ensureActive()
         val outBmp = runCatching { Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888) }.getOrNull() ?: return@withContext null
         outBmp.setPixels(outPixels, 0, w, 0, 0, w, h)
         outBmp
@@ -529,10 +525,7 @@ class FrameSharpnessScanner(private val context: Context) {
     }
 
     fun clearPreviewCache() {
-        cachedPreviewKey = null
-        cachedPreviewPixels = null
-        cachedPreviewW = 0
-        cachedPreviewH = 0
+        cachedPreview = null
     }
 
     private fun processBitmapToneAndCrisp(
@@ -637,6 +630,7 @@ class FrameSharpnessScanner(private val context: Context) {
 
     fun close() {
         isClosed = true
+        clearPreviewCache()
         runCatching { faceDetector.close() }
     }
 }

@@ -12,8 +12,8 @@ android {
         applicationId = "com.darkmodestudio.framedial"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "2.5.0"
+        versionCode = 12
+        versionName = "2.5.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -32,10 +32,15 @@ android {
                 keyAlias = kAlias
                 keyPassword = kPass
             } else {
+                // CI release publication must never silently use a fresh debug key.
+                check(System.getenv("REQUIRE_RELEASE_SIGNING") != "true") { "Original release signing configuration is missing" }
                 initWith(getByName("debug"))
             }
         }
     }
+
+    // Compress native libraries in the downloadable APK; Android extracts them on install.
+    packaging { jniLibs { useLegacyPackaging = true } }
 
     buildTypes {
         release {
@@ -62,6 +67,7 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation(platform("androidx.compose:compose-bom:2024.11.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
@@ -70,9 +76,6 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
 
     implementation("androidx.media3:media3-exoplayer:1.11.1")
-    implementation("androidx.media3:media3-effect:1.11.1")
-    implementation("androidx.media3:media3-inspector:1.11.1")
-    implementation("androidx.media3:media3-inspector-frame:1.11.1")
     implementation("com.google.mlkit:face-detection:16.1.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.9.0")

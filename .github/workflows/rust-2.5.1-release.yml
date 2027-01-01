@@ -1,0 +1,122 @@
+name: FrameDial 2.5.1 Rust release
+on:
+  push:
+    branches: [ development/rust-2.5.1 ]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: framedial-rust-2.5.1
+  cancel-in-progress: false
+jobs:
+  verify-and-release:
+    if: github.ref == 'refs/heads/development/rust-2.5.1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
+        with:
+          cmdline-tools-version: '12266719'
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - name: Install pinned Android tools
+        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Run Rust regression tests
+        run: cargo test --manifest-path rust/framedial_core/Cargo.toml --release
+      - name: Build ARM64 Rust library
+        run: |
+          set -euo pipefail
+          NDK_BIN="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android26-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS='-C link-arg=-Wl,-z,max-page-size=16384'
+          cargo build --manifest-path rust/framedial_core/Cargo.toml --target aarch64-linux-android --release
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          cp rust/framedial_core/target/aarch64-linux-android/release/libframedial_core.so app/src/main/jniLibs/arm64-v8a/
+          "$NDK_BIN/llvm-readelf" -h -lW app/src/main/jniLibs/arm64-v8a/libframedial_core.so
+      - name: Configure original release signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          test -n "$KEYSTORE_BASE64"
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > app/release.jks
+          test -s app/release.jks
+      - name: Test and assemble minified release
+        env:
+          REQUIRE_RELEASE_SIGNING: 'true'
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle --no-daemon testReleaseUnitTest lintRelease assembleRelease
+      - name: Verify size, package, version, offline model and upgrade certificate
+        run: |
+          set -euo pipefail
+          mkdir -p release-output
+          OLD=release-output/previous.apk
+          APK=release-output/FrameDial-v2.5.1-arm64-v8a.apk
+          curl -fL --retry 3 https://github.com/darkmode-studio/FrameDial/releases/download/v2.5.0/app-release.apk -o "$OLD"
+          echo '099ba0afa29f4f095a95bb3a2c787a6f1377a7eabd09e762ede7a3fef79c5d58  release-output/previous.apk' | sha256sum -c -
+          cp app/build/outputs/apk/release/app-release.apk "$APK"
+          TOOLS="$ANDROID_HOME/build-tools/36.0.0"
+          "$TOOLS/apksigner" verify --verbose --print-certs "$OLD" > release-output/previous-signature.txt
+          "$TOOLS/apksigner" verify --verbose --print-certs "$APK" > release-output/signature.txt
+          diff <(grep 'certificate SHA-256 digest:' release-output/previous-signature.txt) <(grep 'certificate SHA-256 digest:' release-output/signature.txt)
+          "$TOOLS/aapt" dump badging "$APK" > release-output/badging.txt
+          grep "name='com.darkmodestudio.framedial' versionCode='12' versionName='2.5.1'" release-output/badging.txt
+          grep "native-code: 'arm64-v8a'" release-output/badging.txt
+          "$TOOLS/zipalign" -c -v 4 "$APK" | tail -n 1
+          python - <<'PY'
+          import os, zipfile
+          old='release-output/previous.apk'
+          new='release-output/FrameDial-v2.5.1-arm64-v8a.apk'
+          with zipfile.ZipFile(old) as a, zipfile.ZipFile(new) as b:
+              assert b.testzip() is None
+              names=set(b.namelist())
+              for path in a.namelist():
+                  if path.startswith('assets/models_bundled/'):
+                      assert path in names and a.read(path)==b.read(path), path
+              assert 'lib/arm64-v8a/libface_detector_v2_jni.so' in names
+              assert 'lib/arm64-v8a/libframedial_core.so' in names
+              assert not any('blood' in x.lower() for x in names)
+              assert all(x.startswith('lib/arm64-v8a/') for x in names if x.startswith('lib/') and x.endswith('.so'))
+          previous=os.path.getsize(old); current=os.path.getsize(new)
+          assert current < previous, (previous,current)
+          report=f'Previous APK: {previous} bytes\nNew APK: {current} bytes\nReduction: {(previous-current)/previous*100:.2f}%\nOriginal signing certificate matched. Offline face models are byte-identical.\n'
+          print(report)
+          open('release-output/verification.txt','w').write(report)
+          PY
+          (cd release-output && sha256sum FrameDial-v2.5.1-arm64-v8a.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          cat release-output/signature.txt | grep 'certificate SHA-256 digest:'
+      - name: Publish verified GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > release-output/notes.md <<'NOTES'
+          FrameDial 2.5.1 retains the Rust image engine and offline portrait detection.
+          - Compressed ARM64 native libraries and removed unused media dependencies.
+          - Fixed Rust image geometry validation, unnecessary row/hash allocations and exposure percentile handling.
+          - Fixed Kotlin fallback hash direction and preview cache consistency.
+          - Release build, Rust regression tests, Kotlin unit tests and lint passed. Original signing certificate verified against v2.5.0.
+          - Physical handset testing remains pending. Native libraries are extracted on installation, so download size savings do not equal installed storage savings.
+          NOTES
+          cat release-output/verification.txt >> release-output/notes.md
+          gh release create v2.5.1 --target "$GITHUB_SHA" --title 'FrameDial 2.5.1 — Rust optimization' --notes-file release-output/notes.md release-output/FrameDial-v2.5.1-arm64-v8a.apk release-output/SHA256SUMS.txt release-output/verification.txt
+          gh release view v2.5.1 --json url,tagName,assets
+      - name: Remove temporary signing file
+        if: always()
+        run: rm -f app/release.jks
