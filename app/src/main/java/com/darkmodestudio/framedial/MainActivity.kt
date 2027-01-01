@@ -73,6 +73,7 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
+import com.darkmodestudio.framedial.engine.BloodSharpnessLab
 import com.darkmodestudio.framedial.engine.EnhanceParams
 import com.darkmodestudio.framedial.engine.FrameDialNative
 import com.darkmodestudio.framedial.engine.FrameSharpnessScanner
@@ -625,6 +626,28 @@ fun FrameDialStudioScreen(initialUri: Uri?) {
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 12.dp, vertical = 8.dp)
             ) {
+                // Opt-in A/B measurement; the app's actual frame ranking stays Rust-backed.
+                val labStats by BloodSharpnessLab.stats.collectAsState()
+                var labEnabled by remember { mutableStateOf(BloodSharpnessLab.enabled) }
+                TextButton(
+                    enabled = BloodSharpnessLab.available && FrameDialNative.loaded && !isScanning && !isRefiningLocal,
+                    onClick = {
+                        BloodSharpnessLab.toggle()
+                        labEnabled = BloodSharpnessLab.enabled
+                    }
+                ) { Text(if (labEnabled) "Blood comparison ON" else "Compare Blood / Rust") }
+                if (!BloodSharpnessLab.available) {
+                    Text("Blood library unavailable; using Rust", color = NeuColors.TextMuted, fontSize = 11.sp)
+                } else if (labEnabled) {
+                    val calls = labStats.calls
+                    val stats = if (calls == 0L) "Scan a video to compare." else {
+                        val rustMs = labStats.rustNs.toDouble() / calls / 1_000_000.0
+                        val bloodMs = labStats.bloodNs.toDouble() / calls / 1_000_000.0
+                        String.format(java.util.Locale.US, "%d scores · Rust %.2f ms · Blood %.2f ms\n%d mismatches · %d failures",
+                            calls, rustMs, bloodMs, labStats.mismatches, labStats.failures)
+                    }
+                    Text(stats, color = NeuColors.TextPrimary, fontSize = 11.sp)
+                }
                 // Header: Rust engine pill + Auto + Before/After Compare + Reset
                 Row(
                     modifier = Modifier.fillMaxWidth(),

@@ -1,0 +1,149 @@
+name: FrameDial Blood-Lab sharpness experiment
+on:
+  push:
+    branches: [experiment/blood-lab-sharpness]
+    paths:
+      - '.github/workflows/blood-sharpness-lab.yml'
+      - 'experiments/blood-sharpness/**'
+      - 'app/**'
+      - 'rust/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: framedial-blood-experiment
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'darkmode-studio/FrameDial' && github.ref == 'refs/heads/experiment/blood-lab-sharpness'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: darkmode-studio/Blood-Lab
+          ref: fd1735f5ce4f379fc3f051f08945f0b81eda70b3
+          path: .blood-lab-source
+          persist-credentials: false
+      - name: Rebuild our actual fork, not a stock compiler
+        env:
+          BLOOD_TOOLCHAIN: local
+          BLOOD_JOBS: '2'
+          BLOOD_THREADS: '2'
+          BLOOD_STD_STORE: '0'
+          BLOOD_CALLS: 'off'
+          BLOOD_OBJ_CACHE: '0'
+        run: |
+          set -euo pipefail
+          seed="$RUNNER_TEMP/blood-seed"
+          mkdir -p "$seed"
+          curl -fL --retry 2 -o "$seed/seed.tar.gz" https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz
+          echo "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  $seed/seed.tar.gz" | sha256sum -c
+          tar -xzf "$seed/seed.tar.gz" -C "$seed"
+          export BLOOD_CACHE_DIR="$RUNNER_TEMP/blood-build-cache"
+          git -C .blood-lab-source rev-parse HEAD
+          sh .blood-lab-source/tools/stage-bootstrap-ws.sh "$RUNNER_TEMP/blood-bootstrap"
+          cd "$RUNNER_TEMP/blood-bootstrap"
+          /usr/bin/time -v "$seed/blood" build --release --opt 2 blood.drive.main -o "$RUNNER_TEMP/blood-lab"
+          "$RUNNER_TEMP/blood-lab" --version
+      - name: Typecheck, test and compile the sharpness library
+        env:
+          BLOOD_TOOLCHAIN: local
+          BLOOD_JOBS: '2'
+          BLOOD_STD_STORE: '0'
+          BLOOD_NO_VERDICT_CACHE: '1'
+        run: |
+          set -euo pipefail
+          ws="$RUNNER_TEMP/frame-blood-src"
+          mkdir -p "$ws" "$RUNNER_TEMP/blood-host"
+          cp -a .blood-lab-source/std "$ws/std"
+          cp -a experiments/blood-sharpness "$ws/framedial_sharpness"
+          printf 'Workspace { members: ["std", "framedial_sharpness"] }\n' > "$ws/workspace.blood"
+          cd "$ws"
+          git init -q
+          export BLOOD_CACHE_DIR="$RUNNER_TEMP/blood-host-cache"
+          "$RUNNER_TEMP/blood-lab" check framedial_sharpness
+          "$RUNNER_TEMP/blood-lab" lint framedial_sharpness
+          "$RUNNER_TEMP/blood-lab" test --release --engine native framedial_sharpness
+          "$RUNNER_TEMP/blood-lab" build framedial_sharpness --release --opt 3 --lto full --trap brief --emit cdylib --emit-header "$RUNNER_TEMP/blood-host/framedial_blood.h" -o "$RUNNER_TEMP/blood-host/libframedial_blood.so"
+          cat "$RUNNER_TEMP/blood-host/framedial_blood.h"
+          file "$RUNNER_TEMP/blood-host/libframedial_blood.so"
+      - name: Exact score parity and alternating Rust versus Blood timings
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo test --manifest-path rust/framedial_core/Cargo.toml --lib
+          export RUSTFLAGS="-L native=$RUNNER_TEMP/blood-host"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/blood-host"
+          export RAYON_NUM_THREADS=4
+          cargo build --manifest-path rust/framedial_core/Cargo.toml --release --example blood_sharpness_bench
+          mkdir -p "$RUNNER_TEMP/outputs"
+          /usr/bin/time -v rust/framedial_core/target/release/examples/blood_sharpness_bench 2>&1 | tee "$RUNNER_TEMP/outputs/host-benchmark.txt"
+          cat "$RUNNER_TEMP/outputs/host-benchmark.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Set up JDK
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+      - name: Prepare Android SDK and NDK
+        run: |
+          set -euo pipefail
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          rustup target add aarch64-linux-android
+      - name: Cross-compile Blood and Rust libraries for ARM64 Android
+        env:
+          BLOOD_TOOLCHAIN: local
+          BLOOD_JOBS: '2'
+          BLOOD_STD_STORE: '0'
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          export BLOOD_CACHE_DIR="$RUNNER_TEMP/blood-android-cache"
+          tc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          native="$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$native" "$RUNNER_TEMP/blood-android"
+          cd "$RUNNER_TEMP/frame-blood-src"
+          "$RUNNER_TEMP/blood-lab" build framedial_sharpness --release --opt 3 --lto full --trap brief --target android-arm64 --emit cdylib --emit-header "$RUNNER_TEMP/blood-android/framedial_blood.h" -o "$native/libframedial_blood.so"
+          "$tc/aarch64-linux-android28-clang" -Wall -Wextra -Werror -O3 -shared -fPIC -Wl,-z,max-page-size=16384 -Wl,-soname,libframedial_blood_jni.so -I"$RUNNER_TEMP/blood-android" "$GITHUB_WORKSPACE/experiments/blood-sharpness/jni_bridge.c" -L"$native" -Wl,--no-undefined -lframedial_blood -o "$native/libframedial_blood_jni.so"
+          cd "$GITHUB_WORKSPACE"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$tc/aarch64-linux-android28-clang"
+          export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+          cargo build --manifest-path rust/framedial_core/Cargo.toml --release --target aarch64-linux-android
+          cp rust/framedial_core/target/aarch64-linux-android/release/libframedial_core.so "$native/"
+          for lib in "$native"/*.so; do file "$lib"; "$tc/llvm-readelf" -h -d -l "$lib"; done
+          "$tc/llvm-readelf" -d "$native/libframedial_blood_jni.so" | grep -F 'libframedial_blood.so'
+          mkdir -p app/src/main/assets/blood-notices
+          cp .blood-lab-source/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} app/src/main/assets/blood-notices/
+      - name: Build and inspect separate debug preview APK
+        run: |
+          set -euo pipefail
+          gradle --no-daemon assembleDebug
+          apk=$(find app/build/outputs/apk/debug -name '*.apk' -print -quit)
+          test -n "$apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$apk"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk" | tee "$RUNNER_TEMP/outputs/apk-info.txt"
+          grep -F "package: name='com.darkmodestudio.framedial.bloodlab'" "$RUNNER_TEMP/outputs/apk-info.txt"
+          python - "$apk" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              for lib in ("framedial_core","framedial_blood","framedial_blood_jni"):
+                  info=z.getinfo(f"lib/arm64-v8a/lib{lib}.so")
+                  print(f"{lib}: raw {info.file_size} bytes; packaged {info.compress_size} bytes")
+                  assert info.file_size > 0
+              assert z.getinfo("assets/blood-notices/LICENSE").file_size > 0
+          PY
+          cp "$apk" "$RUNNER_TEMP/outputs/FrameDial-Blood-Lab-arm64.apk"
+          sha256sum "$RUNNER_TEMP/outputs/FrameDial-Blood-Lab-arm64.apk" | tee "$RUNNER_TEMP/outputs/SHA256SUMS.txt"
+      - name: Upload experiment (no release or production signing)
+        uses: actions/upload-artifact@v4
+        with:
+          name: FrameDial-Blood-Lab-arm64
+          path: ${{ runner.temp }}/outputs/
+          retention-days: 14

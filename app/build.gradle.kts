@@ -9,11 +9,11 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.darkmodestudio.framedial"
-        minSdk = 26
+        applicationId = "com.darkmodestudio.framedial.bloodlab"
+        minSdk = 28
         targetSdk = 35
         versionCode = 11
-        versionName = "2.5.0"
+        versionName = "2.5.0-bloodlab"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

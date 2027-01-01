@@ -118,7 +118,7 @@ object FrameDialNative {
         pixels: IntArray, width: Int, height: Int,
         left: Int, top: Int, right: Int, bottom: Int
     ): Double {
-        if (loaded) return computeTenengrad(pixels, width, height, left, top, right, bottom)
+        if (loaded) return BloodSharpnessLab.compare(pixels, width, height, left, top, right, bottom)
         if (width < 8 || height < 8 || pixels.size < width * height) return 0.0
         val l = left.coerceIn(2, width - 5)
         val t = top.coerceIn(2, height - 5)

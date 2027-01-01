@@ -1,0 +1,67 @@
+namespace framedial_sharpness
+
+@inline(always)
+priv fn luma(px: i32) -> i32 {
+    let r = (px >> 16) & 255
+    let g = (px >> 8) & 255
+    let b = px & 255
+    (77 * r + 150 * g + 29 * b) >> 8
+}
+
+/// Same sampled Sobel (Tenengrad) mean as FrameDial 2.5.0.
+/// The borrowed ARGB8888 buffer remains owned by Android/Rust.
+@export("framedial_blood_tenengrad")
+pub fn tenengrad(pixels: [i32], width: i32, height: i32, box_left: i32, box_top: i32, box_right: i32, box_bottom: i32) -> f64 {
+    if width < 8 || height < 8 { return 0.0 }
+    let w = width.to_u64()
+    if pixels.len() < w * height.to_u64() { return 0.0 }
+    let left = std.num.clamp<i32>(box_left, 2, width - 5).to_u64()
+    let top = std.num.clamp<i32>(box_top, 2, height - 5).to_u64()
+    let right = std.num.clamp<i32>(box_right, left.to_i32() + 2, width - 2).to_u64()
+    let bottom = std.num.clamp<i32>(box_bottom, top.to_i32() + 2, height - 2).to_u64()
+    let min_dim = if right - left < bottom - top { right - left } else { bottom - top }
+    let step = if min_dim / 90 > 1 { min_dim / 90 } else { 1u64 }
+    if bottom <= top + step || right <= left + step { return 0.0 }
+    let sum = 0.0f64
+    let count = 0u64
+    let y = top + step
+    while y < bottom - step {
+        let row_u = (y - step) * w
+        let row_m = y * w
+        let row_d = (y + step) * w
+        let x = left + step
+        while x < right - step {
+            let tl = luma(pixels[row_u + x - step])
+            let tc = luma(pixels[row_u + x])
+            let tr = luma(pixels[row_u + x + step])
+            let ml = luma(pixels[row_m + x - step])
+            let mr = luma(pixels[row_m + x + step])
+            let bl = luma(pixels[row_d + x - step])
+            let bc = luma(pixels[row_d + x])
+            let br = luma(pixels[row_d + x + step])
+            let gx = (-tl + tr - 2 * ml + 2 * mr - bl + br).to_f64()
+            let gy = (-tl - 2 * tc - tr + bl + 2 * bc + br).to_f64()
+            sum += gx * gx + gy * gy
+            count += 1
+            x += step
+        }
+        y += step
+    }
+    if count == 0 { 0.0 } else { sum / count.to_f64() }
+}
+
+test "flat and invalid frames score zero" {
+    let p = Vec.filled<i32>(64u64, 123)
+    assert tenengrad(p.view_of(), 8, 8, 0, 0, 8, 8) == 0.0
+    assert tenengrad(p.view_of(), 16, 16, 0, 0, 16, 16) == 0.0
+    assert tenengrad(p.view_of(), -8, 8, 0, 0, 8, 8) == 0.0
+    assert tenengrad(p.view_of(), 8, 8, 7, 7, -1, -1) == 0.0
+}
+
+test "hard edge has more energy than a flat frame" {
+    let p = Vec.filled<i32>(256u64, 0)
+    for y in 0..16u64 {
+        for x in 8u64..16u64 { p[y * 16 + x] = 16777215 }
+    }
+    assert tenengrad(p.view_of(), 16, 16, 0, 0, 16, 16) > 0.0
+}

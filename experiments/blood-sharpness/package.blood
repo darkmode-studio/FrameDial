@@ -1,0 +1,4 @@
+Package {
+    name: "framedial_sharpness"
+    ffi: Ffi { symbols: ["framedial_blood_tenengrad"] }
+}
